@@ -6,6 +6,12 @@ export const ROOM_TYPES = ['open', 'office', 'meeting', 'lounge', 'kitchen', 'lo
 export const DEFAULT_ROOM_SIZE = { w: 320, h: 240 };
 export const DEFAULT_DOOR_WIDTH = 100;
 
+// Generous ceilings, there only so one save cannot bloat every client.
+export const MAX_ROOMS = 60;
+export const MAX_DOORS_PER_ROOM = 8;
+export const MAX_ITEMS = 500;
+const MAX_ID_LENGTH = 64;
+
 export function roomById(layout, roomId) {
   return (layout.rooms ?? []).find((room) => room.id === roomId) ?? null;
 }
@@ -34,6 +40,10 @@ export function spawnPoint(layout) {
   };
 }
 
+function isObject(value) {
+  return Boolean(value) && typeof value === 'object';
+}
+
 // Fill in defaults so the renderer and the collision code can trust the shape.
 export function normalizeLayout(raw) {
   const layout = raw && typeof raw === 'object' ? raw : {};
@@ -42,7 +52,7 @@ export function normalizeLayout(raw) {
     width: Number(layout.width) > 0 ? Number(layout.width) : 1600,
     height: Number(layout.height) > 0 ? Number(layout.height) : 1000,
     spawn: spawnPoint(layout),
-    rooms: rooms.map((room, index) => ({
+    rooms: rooms.filter(isObject).map((room, index) => ({
       id: String(room.id ?? `room-${index + 1}`),
       name: String(room.name ?? `Room ${index + 1}`),
       type: ROOM_TYPES.includes(room.type) ? room.type : 'other',
@@ -56,7 +66,7 @@ export function normalizeLayout(raw) {
         width: Number(door?.width) || DEFAULT_DOOR_WIDTH,
       })),
     })),
-    desks: (Array.isArray(layout.desks) ? layout.desks : []).map((desk, index) => ({
+    desks: (Array.isArray(layout.desks) ? layout.desks : []).filter(isObject).map((desk, index) => ({
       id: String(desk.id ?? `desk-${index + 1}`),
       label: String(desk.label ?? ''),
       x: Number(desk.x) || 0,
@@ -64,7 +74,7 @@ export function normalizeLayout(raw) {
       w: Number(desk.w) || 90,
       h: Number(desk.h) || 50,
     })),
-    props: (Array.isArray(layout.props) ? layout.props : []).map((prop, index) => ({
+    props: (Array.isArray(layout.props) ? layout.props : []).filter(isObject).map((prop, index) => ({
       id: String(prop.id ?? `prop-${index + 1}`),
       kind: String(prop.kind ?? 'plant'),
       x: Number(prop.x) || 0,
@@ -90,7 +100,7 @@ export function validateLayout(raw) {
   if (!Array.isArray(raw.rooms)) {
     errors.push('rooms must be an array');
   } else {
-    if (raw.rooms.length > 60) errors.push('a floor plan can hold at most 60 rooms');
+    if (raw.rooms.length > MAX_ROOMS) errors.push(`a floor plan can hold at most ${MAX_ROOMS} rooms`);
     const seen = new Set();
     raw.rooms.forEach((room, index) => {
       const at = `rooms[${index}]`;
@@ -99,6 +109,7 @@ export function validateLayout(raw) {
         return;
       }
       if (!room.id || typeof room.id !== 'string') errors.push(`${at}.id is required`);
+      else if (room.id.length > MAX_ID_LENGTH) errors.push(`${at}.id must be at most ${MAX_ID_LENGTH} characters`);
       if (seen.has(room.id)) errors.push(`${at}.id "${room.id}" is duplicated`);
       seen.add(room.id);
       if (!room.name || typeof room.name !== 'string' || room.name.length > 40) {
@@ -116,6 +127,8 @@ export function validateLayout(raw) {
       if (room.doors !== undefined) {
         if (!Array.isArray(room.doors)) {
           errors.push(`${at}.doors must be an array`);
+        } else if (room.doors.length > MAX_DOORS_PER_ROOM) {
+          errors.push(`${at} can have at most ${MAX_DOORS_PER_ROOM} doors`);
         } else {
           room.doors.forEach((door, doorIndex) => {
             const doorAt = `${at}.doors[${doorIndex}]`;
@@ -128,6 +141,25 @@ export function validateLayout(raw) {
         }
       }
     });
+  }
+
+  for (const key of ['desks', 'props']) {
+    if (raw[key] === undefined) continue;
+    if (!Array.isArray(raw[key])) {
+      errors.push(`${key} must be an array`);
+    } else if (raw[key].length > MAX_ITEMS) {
+      errors.push(`a floor plan can hold at most ${MAX_ITEMS} ${key}`);
+    } else if (raw[key].some((item) => !isObject(item))) {
+      errors.push(`every entry in ${key} must be an object`);
+    }
+  }
+
+  if (raw.spawn !== undefined && raw.spawn !== null) {
+    const sx = Number(raw.spawn?.x);
+    const sy = Number(raw.spawn?.y);
+    if (!Number.isFinite(sx) || !Number.isFinite(sy) || sx < 0 || sy < 0 || sx > width || sy > height) {
+      errors.push('spawn must be a point inside the floor');
+    }
   }
 
   return { ok: errors.length === 0, errors };

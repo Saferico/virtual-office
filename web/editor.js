@@ -2,7 +2,7 @@
 // The server validates every save, so a bad rectangle is rejected instead of
 // corrupting the office for everyone.
 
-import { ROOM_TYPES } from '../shared/layout.js';
+import { ROOM_TYPES, roomAt } from '../shared/layout.js';
 
 const MIN_SIZE = 140;
 
@@ -43,9 +43,9 @@ export function createEditor({ getOffice, save, onChange }) {
     if (!open) return false;
     if (!drawing) {
       const office = getOffice();
-      const hit = office.rooms.find(
-        (room) => world.x >= room.x && world.x <= room.x + room.w && world.y >= room.y && world.y <= room.y + room.h,
-      );
+      // Rooms drawn later sit on top, so pick the last one under the pointer,
+      // the same rule roomAt uses for where an avatar is standing.
+      const hit = roomAt(office, world.x, world.y);
       selectedId = hit ? hit.id : null;
       onChange?.();
       return true;

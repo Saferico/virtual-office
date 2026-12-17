@@ -21,6 +21,7 @@ const CONTENT_TYPES = {
 };
 
 const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30;
+const SESSION_SWEEP_MS = 1000 * 60 * 60;
 const MAX_BODY_BYTES = 256 * 1024;
 
 function json(res, status, body) {
@@ -59,10 +60,21 @@ function readBody(req) {
 }
 
 function serveStatic(config, req, res, pathname) {
-  const relative = pathname === '/' ? 'index.html' : pathname.replace(/^\/+/, '');
-  const target = path.resolve(config.publicDir, relative);
-  if (!target.startsWith(path.resolve(config.publicDir))) {
-    res.writeHead(403).end('Forbidden');
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Bad request\n');
+    return;
+  }
+  const relative = decoded === '/' ? 'index.html' : decoded.replace(/^\/+/, '');
+  const root = path.resolve(config.publicDir);
+  const target = path.resolve(root, relative);
+  // A bare prefix check would also accept a sibling such as "public-old/".
+  if (relative.includes('\0') || (target !== root && !target.startsWith(`${root}${path.sep}`))) {
+    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    res.end('Forbidden\n');
     return;
   }
   fs.stat(target, (error, stats) => {
@@ -94,24 +106,16 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
     ownerName: config.ownerName,
   });
 
-  const realtime = createRealtime({
-    store: dataStore,
-    config,
-    sessions,
-    officeName: config.officeName,
-    logger,
-  });
-
   function issueToken(userId) {
     const token = crypto.randomBytes(24).toString('base64url');
     sessions.set(token, { userId, createdAt: Date.now() });
     return token;
   }
 
-  function sessionUser(req) {
-    const header = req.headers.authorization ?? '';
-    const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-    const session = sessions.get(token);
+  // The single place a token turns into a user, used by the HTTP API and the
+  // WebSocket alike, so an expired session is refused on both.
+  function userForToken(token) {
+    const session = token ? sessions.get(token) : null;
     if (!session) return null;
     if (Date.now() - session.createdAt > SESSION_TTL_MS) {
       sessions.delete(token);
@@ -119,6 +123,31 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
     }
     return dataStore.getUser(session.userId);
   }
+
+  function bearerToken(req) {
+    const header = req.headers.authorization ?? '';
+    return header.startsWith('Bearer ') ? header.slice(7) : '';
+  }
+
+  function sessionUser(req) {
+    return userForToken(bearerToken(req));
+  }
+
+  function sweepSessions() {
+    const now = Date.now();
+    for (const [token, session] of sessions) {
+      if (now - session.createdAt > SESSION_TTL_MS) sessions.delete(token);
+    }
+  }
+
+  const realtime = createRealtime({
+    store: dataStore,
+    config,
+    authenticate: userForToken,
+    officeName: config.officeName,
+    logger,
+  });
+  let sweeper = null;
 
   const server = http.createServer(async (req, res) => {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
@@ -154,7 +183,7 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
 
       if (pathname === '/api/session' && req.method === 'POST') {
         const body = await readBody(req);
-        const user = dataStore.signIn(body.name, body.password);
+        const user = await dataStore.signIn(body.name, body.password);
         const token = issueToken(user.id);
         json(res, 200, { token, user, officeName: config.officeName });
         return;
@@ -174,9 +203,7 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
       }
 
       if (pathname === '/api/session' && req.method === 'DELETE') {
-        const header = req.headers.authorization ?? '';
-        const token = header.startsWith('Bearer ') ? header.slice(7) : '';
-        sessions.delete(token);
+        sessions.delete(bearerToken(req));
         json(res, 200, { ok: true });
         return;
       }
@@ -211,10 +238,16 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
     sessions,
     async listen(port = config.port, host = config.host) {
       realtime.start();
+      if (!sweeper) {
+        sweeper = setInterval(sweepSessions, SESSION_SWEEP_MS);
+        sweeper.unref?.();
+      }
       await new Promise((resolve) => server.listen(port, host, resolve));
       return server.address();
     },
     async close() {
+      clearInterval(sweeper);
+      sweeper = null;
       realtime.stop();
       await new Promise((resolve) => {
         server.close(() => resolve());
