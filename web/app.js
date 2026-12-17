@@ -1,0 +1,868 @@
+// The client controller: session, movement, rendering, chat and calls.
+
+import { createRenderer } from './render.js';
+import { createMediaManager } from './media.js';
+import { createSocket } from './net.js';
+import { createEditor } from './editor.js';
+import { normalizeLayout, roomAt, roomById } from '../shared/layout.js';
+import { buildWalls, resolveMove, AVATAR_RADIUS } from '../shared/collision.js';
+import { OFFICE_CHANNEL, dmChannelId, roomChannelId } from '../shared/channels.js';
+
+const WALK_SPEED = 230; // world pixels per second
+const MOVE_SEND_MS = 90;
+
+const els = {
+  login: document.getElementById('login'),
+  loginForm: document.getElementById('login-form'),
+  loginName: document.getElementById('login-name'),
+  loginPassword: document.getElementById('login-password'),
+  loginSubmit: document.getElementById('login-submit'),
+  loginError: document.getElementById('login-error'),
+  app: document.getElementById('app'),
+  officeName: document.getElementById('office-name'),
+  meDot: document.getElementById('me-dot'),
+  meName: document.getElementById('me-name'),
+  statusSelect: document.getElementById('status-select'),
+  editToggle: document.getElementById('edit-toggle'),
+  signOut: document.getElementById('sign-out'),
+  canvas: document.getElementById('office'),
+  onlineCount: document.getElementById('online-count'),
+  peopleList: document.getElementById('people-list'),
+  callPanel: document.getElementById('call-panel'),
+  callTitle: document.getElementById('call-title'),
+  callMode: document.getElementById('call-mode'),
+  callTiles: document.getElementById('call-tiles'),
+  callMute: document.getElementById('call-mute'),
+  callCamera: document.getElementById('call-camera'),
+  callLeave: document.getElementById('call-leave'),
+  callNote: document.getElementById('call-note'),
+  tabs: [...document.querySelectorAll('.tab')],
+  chatContext: document.getElementById('chat-context'),
+  messages: document.getElementById('messages'),
+  chatForm: document.getElementById('chat-form'),
+  chatInput: document.getElementById('chat-input'),
+  editor: document.getElementById('editor'),
+  editorDraw: document.getElementById('editor-draw'),
+  editorDone: document.getElementById('editor-done'),
+  editorRooms: document.getElementById('editor-rooms'),
+  editorError: document.getElementById('editor-error'),
+  toast: document.getElementById('toast'),
+  joinBar: document.getElementById('join-bar'),
+  joinText: document.getElementById('join-text'),
+  joinCamera: document.getElementById('join-camera'),
+  joinAudio: document.getElementById('join-audio'),
+  joinDismiss: document.getElementById('join-dismiss'),
+};
+
+const state = {
+  token: null,
+  self: null,
+  officeName: 'Office',
+  office: null,
+  walls: [],
+  avatars: new Map(),
+  me: { x: 0, y: 0 },
+  target: null,
+  keys: new Set(),
+  near: [],
+  channels: new Map(),
+  tab: 'office',
+  dmPeer: null,
+  proximityRadius: 130,
+  call: { roomId: null, mode: null, peers: [] },
+  remoteStreams: new Map(),
+  tiles: new Map(),
+  joinDismissedFor: null,
+  lastFrame: 0,
+  lastMoveSent: 0,
+  dirty: false,
+  roomId: null,
+};
+
+const socket = createSocket({
+  onMessage: handleMessage,
+  onClose: (event) => {
+    if (event.code === 4401) {
+      localStorage.removeItem('vo.token');
+      showToast('Your session ended. Sign in again.');
+      setTimeout(() => location.reload(), 1200);
+    }
+  },
+});
+
+const media = createMediaManager({ send: (payload) => socket.send(payload), onEvent: handleMediaEvent });
+const renderer = createRenderer(els.canvas);
+const editor = createEditor({
+  getOffice: () => state.office,
+  save: saveOffice,
+  onChange: () => draw(),
+});
+
+function showToast(message) {
+  els.toast.textContent = message;
+  els.toast.hidden = false;
+  clearTimeout(showToast.timer);
+  showToast.timer = setTimeout(() => {
+    els.toast.hidden = true;
+  }, 5000);
+}
+
+async function api(path, { method = 'GET', body, token } = {}) {
+  const headers = {};
+  if (body) headers['content-type'] = 'application/json';
+  if (token) headers.authorization = `Bearer ${token}`;
+  const response = await fetch(path, { method, headers, body: body ? JSON.stringify(body) : undefined });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(data.error ?? `Request failed (${response.status})`);
+    error.errors = data.errors;
+    throw error;
+  }
+  return data;
+}
+
+/* Session ---------------------------------------------------------------- */
+
+async function boot() {
+  const token = localStorage.getItem('vo.token');
+  if (token) {
+    try {
+      const { user, officeName } = await api('/api/session', { token });
+      startSession(token, user, officeName);
+      return;
+    } catch {
+      localStorage.removeItem('vo.token');
+    }
+  }
+  els.login.hidden = false;
+  els.loginName.focus();
+}
+
+els.loginForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  els.loginError.textContent = '';
+  els.loginSubmit.disabled = true;
+  try {
+    const { token, user, officeName } = await api('/api/session', {
+      method: 'POST',
+      body: { name: els.loginName.value, password: els.loginPassword.value },
+    });
+    localStorage.setItem('vo.token', token);
+    startSession(token, user, officeName);
+  } catch (error) {
+    els.loginError.textContent = error.message;
+  } finally {
+    els.loginSubmit.disabled = false;
+  }
+});
+
+function startSession(token, user, officeName) {
+  state.token = token;
+  state.self = user;
+  state.officeName = officeName;
+  els.login.hidden = true;
+  els.app.hidden = false;
+  els.officeName.textContent = officeName;
+  els.meName.textContent = user.name;
+  els.meDot.dataset.status = 'available';
+  els.editToggle.hidden = !user.isOwner;
+  socket.open(token);
+  requestAnimationFrame(frame);
+}
+
+els.signOut.addEventListener('click', async () => {
+  try {
+    await api('/api/session', { method: 'DELETE', token: state.token });
+  } catch {
+    // Signing out locally is enough even if the request fails.
+  }
+  localStorage.removeItem('vo.token');
+  socket.close();
+  location.reload();
+});
+
+els.statusSelect.addEventListener('change', () => {
+  els.meDot.dataset.status = els.statusSelect.value;
+  socket.send({ t: 'status', status: els.statusSelect.value });
+});
+
+/* Realtime messages ------------------------------------------------------ */
+
+function handleMessage(message) {
+  switch (message.t) {
+    case 'welcome':
+      onWelcome(message);
+      break;
+    case 'avatars':
+      onAvatars(message.avatars ?? []);
+      break;
+    case 'move':
+      for (const [id, x, y] of message.items ?? []) {
+        const avatar = state.avatars.get(id);
+        if (avatar) {
+          avatar.x = x;
+          avatar.y = y;
+        }
+      }
+      break;
+    case 'near':
+      state.near = message.peers ?? [];
+      if (!state.dmPeer || !state.near.includes(state.dmPeer)) {
+        state.dmPeer = state.near[0] ?? null;
+      }
+      renderChat();
+      renderPeople();
+      break;
+    case 'chat':
+      onChatMessage(message.channelId, message.message);
+      break;
+    case 'chat:history':
+      state.channels.set(message.channelId, message.messages ?? []);
+      renderChat();
+      break;
+    case 'office':
+      onOffice(message.office);
+      break;
+    case 'correct':
+      state.me = { x: message.x, y: message.y };
+      break;
+    case 'call:state':
+      state.call = { roomId: message.roomId, mode: message.mode, peers: message.peers ?? [] };
+      media.handleCallState(message);
+      renderCall();
+      renderPeople();
+      maybeShowJoinBar();
+      break;
+    case 'call:joined':
+      renderCall();
+      break;
+    case 'call:left':
+      if (message.reason) showToast(message.reason);
+      media.leave({ notify: false });
+      state.remoteStreams.clear();
+      renderCall();
+      maybeShowJoinBar();
+      break;
+    case 'rtc:signal':
+      media.handleSignal({ from: message.from, signal: message.signal });
+      break;
+    case 'error':
+      showToast(message.message);
+      break;
+    default:
+      break;
+  }
+}
+
+function onWelcome(message) {
+  state.self = { ...state.self, ...message.self };
+  state.officeName = message.officeName ?? state.officeName;
+  els.officeName.textContent = state.officeName;
+  els.editToggle.hidden = !state.self.isOwner;
+  state.office = normalizeLayout(message.office);
+  state.walls = buildWalls(state.office);
+  state.avatars = new Map((message.avatars ?? []).map((avatar) => [avatar.id, avatar]));
+  state.me = { x: message.you.x, y: message.you.y };
+  state.roomId = message.you.roomId;
+  state.proximityRadius = message.proximityRadius ?? state.proximityRadius;
+  state.near = message.near ?? [];
+  state.dmPeer = state.near[0] ?? null;
+  state.channels = new Map(Object.entries(message.channels ?? {}));
+  els.statusSelect.value = message.you.status ?? 'available';
+  els.meDot.dataset.status = message.you.status ?? 'available';
+  media.configure({
+    iceServers: message.iceServers ?? [],
+    mediaLimit: message.mediaLimit,
+    id: state.self.id,
+  });
+  renderPeople();
+  renderChat();
+  maybeShowJoinBar();
+}
+
+function onAvatars(avatars) {
+  // The room shown in the UI follows this browser's own avatar, which the
+  // frame loop below keeps in step with the server's corrections.
+  state.avatars = new Map(avatars.map((avatar) => [avatar.id, avatar]));
+  renderPeople();
+  maybeShowJoinBar();
+  updateChatContext();
+}
+
+function onOffice(raw) {
+  state.office = normalizeLayout(raw);
+  state.walls = buildWalls(state.office);
+  if (editor.isOpen()) editor.renderList(els.editorRooms, { onError: showEditorError });
+  // Room names appear in the people list and the chat context, so both follow
+  // a floor plan change.
+  renderPeople();
+  updateChatContext();
+}
+
+function onChatMessage(channelId, message) {
+  const list = state.channels.get(channelId) ?? [];
+  list.push(message);
+  if (list.length > 200) list.splice(0, list.length - 200);
+  state.channels.set(channelId, list);
+  renderChat();
+}
+
+/* Movement --------------------------------------------------------------- */
+
+const KEY_MAP = {
+  arrowup: 'up',
+  w: 'up',
+  arrowdown: 'down',
+  s: 'down',
+  arrowleft: 'left',
+  a: 'left',
+  arrowright: 'right',
+  d: 'right',
+};
+
+window.addEventListener('keydown', (event) => {
+  const tag = event.target?.tagName;
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+  const direction = KEY_MAP[event.key.toLowerCase()];
+  if (!direction) return;
+  event.preventDefault();
+  state.keys.add(direction);
+});
+
+window.addEventListener('keyup', (event) => {
+  const direction = KEY_MAP[event.key.toLowerCase()];
+  if (direction) state.keys.delete(direction);
+});
+
+els.canvas.addEventListener('pointerdown', (event) => {
+  const world = renderer.screenToWorld(event.clientX, event.clientY);
+  if (editor.isOpen()) {
+    els.canvas.setPointerCapture(event.pointerId);
+    editor.handleDown(world);
+    return;
+  }
+  state.target = world;
+});
+
+els.canvas.addEventListener('pointermove', (event) => {
+  if (!editor.isOpen()) return;
+  editor.handleMove(renderer.screenToWorld(event.clientX, event.clientY));
+});
+
+els.canvas.addEventListener('pointerup', (event) => {
+  if (!editor.isOpen()) return;
+  editor.handleUp(renderer.screenToWorld(event.clientX, event.clientY));
+});
+
+function moveTo(x, y) {
+  const resolved = resolveMove(state.office, state.walls, state.me, { x, y }, AVATAR_RADIUS);
+  if (Math.abs(resolved.x - state.me.x) < 0.01 && Math.abs(resolved.y - state.me.y) < 0.01) {
+    state.target = null;
+    return;
+  }
+  state.me = resolved;
+  state.dirty = true;
+}
+
+function step(delta) {
+  if (editor.isOpen()) return;
+  let dx = 0;
+  let dy = 0;
+  if (state.keys.has('left')) dx -= 1;
+  if (state.keys.has('right')) dx += 1;
+  if (state.keys.has('up')) dy -= 1;
+  if (state.keys.has('down')) dy += 1;
+
+  if (dx !== 0 || dy !== 0) {
+    state.target = null;
+    const length = Math.hypot(dx, dy) || 1;
+    moveTo(state.me.x + (dx / length) * WALK_SPEED * delta, state.me.y + (dy / length) * WALK_SPEED * delta);
+    return;
+  }
+
+  if (state.target) {
+    const dx2 = state.target.x - state.me.x;
+    const dy2 = state.target.y - state.me.y;
+    const distance = Math.hypot(dx2, dy2);
+    if (distance < 3) {
+      state.target = null;
+      return;
+    }
+    const stepLength = Math.min(WALK_SPEED * delta, distance);
+    moveTo(state.me.x + (dx2 / distance) * stepLength, state.me.y + (dy2 / distance) * stepLength);
+  }
+}
+
+function frame(now) {
+  const delta = state.lastFrame ? Math.min(0.06, (now - state.lastFrame) / 1000) : 0;
+  state.lastFrame = now;
+
+  if (state.office) {
+    step(delta);
+    flushMove(now);
+    const roomId = currentRoomId();
+    if (roomId !== state.roomId) {
+      state.roomId = roomId;
+      updateChatContext();
+      maybeShowJoinBar();
+      if (media.state.roomId && media.state.roomId !== roomId) {
+        media.leave();
+        showToast('You left the room, so the call ended.');
+        renderCall();
+      }
+    }
+    draw();
+  }
+
+  requestAnimationFrame(frame);
+}
+
+function flushMove(now) {
+  if (!state.dirty) return;
+  if (now - state.lastMoveSent < MOVE_SEND_MS) return;
+  state.lastMoveSent = now;
+  state.dirty = false;
+  socket.send({ t: 'move', x: Math.round(state.me.x * 10) / 10, y: Math.round(state.me.y * 10) / 10 });
+}
+
+function draw() {
+  if (!state.office) return;
+  const selfAvatar = state.avatars.get(state.self?.id);
+  if (selfAvatar) {
+    selfAvatar.x = state.me.x;
+    selfAvatar.y = state.me.y;
+  }
+  renderer.draw({
+    office: state.office,
+    avatars: state.avatars,
+    selfId: state.self?.id,
+    near: state.near,
+    target: state.target,
+    callPeers: new Set(state.call.peers.map((peer) => peer.id)),
+    proximityRadius: state.proximityRadius,
+    editor: editor.isOpen() ? editor.scene() : {},
+  });
+}
+
+/* People ----------------------------------------------------------------- */
+
+const STATUS_LABEL = { available: 'available', busy: 'busy', away: 'away' };
+
+function renderPeople() {
+  const office = state.office;
+  if (!office) return;
+  const callIds = new Set(state.call.peers.map((peer) => peer.id));
+  const groups = new Map();
+
+  for (const avatar of state.avatars.values()) {
+    const roomName = avatar.roomId ? roomById(office, avatar.roomId)?.name ?? 'Elsewhere' : 'Hallway';
+    if (!groups.has(roomName)) groups.set(roomName, []);
+    groups.get(roomName).push(avatar);
+  }
+
+  els.onlineCount.textContent = String(state.avatars.size);
+  els.peopleList.innerHTML = '';
+
+  for (const [roomName, people] of [...groups.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    const heading = document.createElement('li');
+    heading.className = 'room-group';
+    heading.textContent = `${roomName} (${people.length})`;
+    els.peopleList.append(heading);
+
+    for (const person of people.sort((a, b) => a.name.localeCompare(b.name))) {
+      const item = document.createElement('li');
+      item.className = 'person';
+
+      const swatch = document.createElement('span');
+      swatch.className = 'swatch';
+      swatch.style.background = person.color;
+
+      const who = document.createElement('span');
+      who.className = 'who';
+      who.textContent = person.id === state.self?.id ? `${person.name} (you)` : person.name;
+
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      if (callIds.has(person.id)) {
+        tag.classList.add('call');
+        tag.textContent = 'on call';
+      } else {
+        tag.textContent = STATUS_LABEL[person.status] ?? person.status;
+      }
+
+      item.append(swatch, who, tag);
+      els.peopleList.append(item);
+    }
+  }
+}
+
+/* Chat ------------------------------------------------------------------- */
+
+function currentRoomId() {
+  if (!state.office) return null;
+  return roomAt(state.office, state.me.x, state.me.y)?.id ?? null;
+}
+
+function activeChannelId() {
+  if (state.tab === 'office') return OFFICE_CHANNEL;
+  if (state.tab === 'room') return roomChannelId(currentRoomId());
+  if (state.tab === 'dm') return state.dmPeer && state.self ? dmChannelId(state.self.id, state.dmPeer) : null;
+  return OFFICE_CHANNEL;
+}
+
+function peerName(peerId) {
+  return state.avatars.get(peerId)?.name ?? 'Someone';
+}
+
+function updateChatContext() {
+  const roomId = currentRoomId();
+  const roomName = roomId ? roomById(state.office, roomId)?.name : null;
+  let text = '';
+  if (state.tab === 'office') text = 'Everyone in the office';
+  else if (state.tab === 'room') text = roomName ? `Everyone in ${roomName}` : 'Walk into a room to use its channel';
+  else if (state.tab === 'dm') {
+    text = state.dmPeer ? `Close to ${peerName(state.dmPeer)}` : 'Walk up to someone and a chat opens';
+  }
+  els.chatContext.textContent = text;
+
+  const channelId = activeChannelId();
+  const disabled = !channelId;
+  els.chatInput.disabled = disabled;
+  els.chatInput.placeholder = disabled
+    ? state.tab === 'dm'
+      ? 'Nobody close enough to chat'
+      : 'Walk into a room first'
+    : 'Say something';
+
+  for (const tab of els.tabs) {
+    tab.classList.toggle('active', tab.dataset.tab === state.tab);
+  }
+
+  renderMessages(channelId);
+}
+
+function renderMessages(channelId) {
+  els.messages.innerHTML = '';
+  const list = channelId ? state.channels.get(channelId) ?? [] : [];
+  if (list.length === 0) {
+    const empty = document.createElement('li');
+    empty.className = 'empty';
+    empty.textContent =
+      state.tab === 'dm' ? 'Say hello while you are standing next to each other.' : 'No messages yet.';
+    els.messages.append(empty);
+    return;
+  }
+
+  for (const message of list.slice(-60)) {
+    const item = document.createElement('li');
+    if (message.fromId === state.self?.id) item.classList.add('mine');
+    const who = document.createElement('span');
+    who.className = 'who';
+    who.textContent = message.fromId === state.self?.id ? 'You' : message.fromName;
+    const body = document.createElement('span');
+    body.className = 'body';
+    body.textContent = message.body;
+    item.append(who, body);
+    els.messages.append(item);
+  }
+  els.messages.scrollTop = els.messages.scrollHeight;
+}
+
+function renderChat() {
+  updateChatContext();
+}
+
+for (const tab of els.tabs) {
+  tab.addEventListener('click', () => {
+    state.tab = tab.dataset.tab;
+    if (state.tab === 'dm' && !state.dmPeer && state.near.length > 0) state.dmPeer = state.near[0];
+    renderChat();
+  });
+}
+
+els.chatForm.addEventListener('submit', (event) => {
+  event.preventDefault();
+  const body = els.chatInput.value.trim();
+  if (!body) return;
+
+  let channel = null;
+  if (state.tab === 'office') channel = { kind: 'office' };
+  else if (state.tab === 'room') {
+    const roomId = currentRoomId();
+    if (!roomId) return;
+    channel = { kind: 'room', roomId };
+  } else if (state.tab === 'dm') {
+    if (!state.dmPeer) return;
+    channel = { kind: 'dm', peerId: state.dmPeer };
+  }
+  if (!channel) return;
+
+  socket.send({ t: 'chat', channel, body });
+  els.chatInput.value = '';
+});
+
+/* Calls ------------------------------------------------------------------ */
+
+function handleMediaEvent(event) {
+  switch (event.type) {
+    case 'track':
+      state.remoteStreams.set(event.peerId, event.stream);
+      renderCall();
+      break;
+    case 'peer-removed':
+      state.remoteStreams.delete(event.peerId);
+      renderCall();
+      break;
+    case 'local':
+    case 'joined':
+    case 'roster':
+      renderCall();
+      break;
+    case 'note':
+      els.callNote.textContent = event.message;
+      break;
+    case 'error':
+      showToast(event.message);
+      break;
+    case 'left':
+      state.remoteStreams.clear();
+      renderCall();
+      maybeShowJoinBar();
+      break;
+    default:
+      break;
+  }
+}
+
+function tileFor(id, name, color) {
+  let tile = state.tiles.get(id);
+  if (tile) return tile;
+
+  const el = document.createElement('div');
+  el.className = 'tile';
+
+  const video = document.createElement('video');
+  video.autoplay = true;
+  video.playsInline = true;
+  video.muted = id === 'self';
+
+  const fallback = document.createElement('div');
+  fallback.className = 'tile-fallback';
+  fallback.style.background = color;
+  fallback.textContent = name.slice(0, 1).toUpperCase();
+
+  const label = document.createElement('span');
+  label.className = 'tile-name';
+  label.textContent = name;
+
+  el.append(video, fallback, label);
+  els.callTiles.append(el);
+
+  tile = { el, video, fallback, label };
+  state.tiles.set(id, tile);
+  return tile;
+}
+
+function renderCall() {
+  const activeRoom = media.state.roomId;
+  els.callPanel.hidden = !activeRoom;
+  if (!activeRoom) {
+    for (const tile of state.tiles.values()) tile.el.remove();
+    state.tiles.clear();
+    return;
+  }
+
+  els.callTitle.textContent = roomById(state.office, activeRoom)?.name ?? 'Call';
+  els.callMode.textContent = media.state.mode === 'audio' ? 'audio only' : 'video';
+
+  const roster = state.call.peers.length > 0 ? state.call.peers : [];
+  const peers = roster.filter((peer) => peer.id !== state.self?.id);
+  els.callTiles.classList.toggle('single', peers.length === 0);
+
+  const wanted = new Set(['self', ...peers.map((peer) => peer.id)]);
+  for (const [id, tile] of state.tiles) {
+    if (!wanted.has(id)) {
+      tile.el.remove();
+      state.tiles.delete(id);
+    }
+  }
+
+  const selfTile = tileFor('self', `${state.self?.name ?? 'You'} (you)`, state.self?.color ?? '#4f7cff');
+  const localStream = media.localStream;
+  if (localStream && selfTile.video.srcObject !== localStream) {
+    selfTile.video.srcObject = localStream;
+  }
+  const cameraOn = Boolean(media.state.cameraOn) && Boolean(localStream?.getVideoTracks().length);
+  selfTile.el.classList.toggle('audio-only', !cameraOn);
+  selfTile.video.play?.().catch(() => {});
+  els.callTiles.prepend(selfTile.el);
+
+  for (const peer of peers) {
+    const tile = tileFor(peer.id, peer.name, peer.color);
+    const stream = state.remoteStreams.get(peer.id) ?? null;
+    if (stream && tile.video.srcObject !== stream) {
+      tile.video.srcObject = stream;
+      tile.video.play?.().catch(() => {});
+    }
+    // Whether a tile shows video follows the roster the server sends (who has
+    // their camera on in a video-mode room), not a guess from the track state.
+    tile.el.classList.toggle('audio-only', peer.video === false);
+  }
+
+  els.callMute.textContent = media.state.micOn ? 'Mute' : 'Unmute';
+  els.callCamera.textContent = media.state.cameraOn ? 'Camera off' : 'Camera on';
+  els.callCamera.disabled = media.state.mode === 'audio';
+  els.callNote.textContent =
+    media.state.mode === 'audio'
+      ? 'More than eight people here, so the call is audio only.'
+      : 'Video for up to eight people in a room.';
+}
+
+async function joinCall(withVideo) {
+  const roomId = currentRoomId();
+  if (!roomId) {
+    showToast('Walk into a room before joining a call.');
+    return;
+  }
+  els.joinBar.hidden = true;
+  state.joinDismissedFor = null;
+
+  let error = null;
+  try {
+    await media.join({ roomId, withVideo });
+  } catch (firstError) {
+    error = firstError;
+    if (withVideo) {
+      try {
+        await media.join({ roomId, withVideo: false });
+        showToast('Camera unavailable, so you joined with audio only.');
+        return;
+      } catch (secondError) {
+        error = secondError;
+      }
+    }
+  }
+
+  if (error) {
+    media.leave({ notify: false });
+    state.joinDismissedFor = roomId;
+    const denied = error.name === 'NotAllowedError' || error.name === 'SecurityError';
+    showToast(
+      denied
+        ? 'No camera or microphone access. You are still in the room as an avatar, and text chat works.'
+        : `Could not start the call: ${error.message}`,
+    );
+    els.callNote.textContent = 'No microphone or camera. You are still here as an avatar.';
+  }
+  renderCall();
+}
+
+els.joinCamera.addEventListener('click', () => joinCall(true));
+els.joinAudio.addEventListener('click', () => joinCall(false));
+els.joinDismiss.addEventListener('click', () => {
+  state.joinDismissedFor = currentRoomId();
+  els.joinBar.hidden = true;
+});
+
+els.callMute.addEventListener('click', () => media.setMic(!media.state.micOn));
+els.callCamera.addEventListener('click', () => media.setCamera(!media.state.cameraOn));
+els.callLeave.addEventListener('click', () => {
+  media.leave();
+  renderCall();
+  maybeShowJoinBar();
+});
+
+function maybeShowJoinBar() {
+  if (!state.office || !state.self) return;
+  if (media.state.roomId) {
+    els.joinBar.hidden = true;
+    return;
+  }
+  const roomId = currentRoomId();
+  if (!roomId || state.joinDismissedFor === roomId) {
+    els.joinBar.hidden = true;
+    return;
+  }
+
+  const others = [...state.avatars.values()].filter(
+    (avatar) => avatar.id !== state.self.id && avatar.roomId === roomId,
+  );
+  const callHere = state.call.roomId === roomId && state.call.peers.length > 0;
+  if (others.length === 0 && !callHere) {
+    els.joinBar.hidden = true;
+    return;
+  }
+
+  const roomName = roomById(state.office, roomId)?.name ?? 'this room';
+  els.joinText.textContent = `${roomName} · ${others.length} ${others.length === 1 ? 'person' : 'people'} here`;
+  els.joinBar.hidden = false;
+}
+
+/* Floor plan editor ------------------------------------------------------ */
+
+function showEditorError(message) {
+  els.editorError.textContent = message;
+}
+
+async function saveOffice(layout) {
+  els.editorError.textContent = '';
+  try {
+    const { office } = await api('/api/office', { method: 'PUT', body: { office: layout }, token: state.token });
+    onOffice(office);
+  } catch (error) {
+    showEditorError(error.message);
+    throw error;
+  }
+}
+
+els.editToggle.addEventListener('click', () => {
+  const open = !editor.isOpen();
+  editor.setOpen(open);
+  els.editor.hidden = !open;
+  els.editToggle.textContent = open ? 'Stop editing' : 'Edit floor plan';
+  if (open) editor.renderList(els.editorRooms, { onError: showEditorError });
+});
+
+els.editorDraw.addEventListener('click', () => {
+  editor.startDraw();
+  showToast('Drag on the floor to draw a room.');
+});
+
+els.editorDone.addEventListener('click', () => {
+  editor.setOpen(false);
+  els.editor.hidden = true;
+  els.editToggle.textContent = 'Edit floor plan';
+});
+
+/* Start ------------------------------------------------------------------ */
+
+boot();
+
+// Exposed for the end-to-end script, which drives a real browser.
+window.__virtualOffice = {
+  state,
+  media,
+  socket,
+  worldToScreen: (x, y) => {
+    const view = renderer.view;
+    const rect = els.canvas.getBoundingClientRect();
+    return { x: rect.left + view.offsetX + x * view.scale, y: rect.top + view.offsetY + y * view.scale };
+  },
+  tiles: () =>
+    [...els.callTiles.querySelectorAll('video')].map((video) => ({
+      width: video.videoWidth,
+      height: video.videoHeight,
+      readyState: video.readyState,
+      paused: video.paused,
+      hasStream: Boolean(video.srcObject),
+    })),
+  debug: () => ({
+    me: state.me,
+    roomId: currentRoomId(),
+    near: state.near,
+    avatars: [...state.avatars.values()].map((avatar) => ({ id: avatar.id, name: avatar.name, roomId: avatar.roomId })),
+    call: state.call,
+    media: media.debug(),
+    channels: [...state.channels.keys()],
+  }),
+};

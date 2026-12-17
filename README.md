@@ -1,0 +1,201 @@
+# Virtual Office
+
+Turn your company into a virtual office in the browser. A 2D floor plan with
+rooms, desks and a kitchen, an avatar for every person, live presence, chat that
+opens when two people get close, and voice and video for the people in the same
+room.
+
+Self-hosted, one command, no paid services anywhere in the stack.
+
+![Two people in the same room, video tiles live and the proximity chat open](docs/screenshot.png)
+
+## What you get
+
+- **A floor plan you draw.** Rooms, desks and common areas, laid out by the owner
+  in the browser and saved on the server. New rooms take a drag.
+- **Avatars that move.** WASD or arrow keys, or click the floor to walk there.
+  Walls and doorways are real: the server checks every step, so nobody walks
+  through a wall.
+- **Presence.** Who is online, which room they are in, and a status each person
+  sets: available, busy or away.
+- **Proximity chat.** Walk up to someone and a direct chat opens. Walk away and it
+  closes, with the history kept. Plus a channel per room and one for the whole
+  office.
+- **Voice and video in rooms.** Join the call in the room you are standing in.
+  Mute, camera off and leaving really stop the streams (they stop the tracks, not
+  just the tile).
+- **Works without a camera.** Deny the permission and you are still an avatar in
+  the room with text chat. The app never blocks on media.
+- **One command.** `docker compose up --build`, and a documented path for a
+  single small VPS.
+
+## Quick start
+
+```bash
+git clone https://github.com/Saferico/virtual-office.git
+cd virtual-office
+docker compose up --build
+```
+
+Open <http://localhost:8080>, pick a name, and you are in the office. Open a
+second browser window with another name to see two avatars.
+
+Calls work out of the box on one machine. On a server, set `TURN_URL` (see
+[Configuration](#configuration)) so audio and video can cross NAT.
+
+### Without Docker
+
+Needs Node.js 20 or newer.
+
+```bash
+npm install
+npm run build
+npm start
+```
+
+`npm run dev` rebuilds the client and restarts the server as you edit.
+
+### Try the whole thing in one minute
+
+1. Open two browser windows at <http://localhost:8080> and sign in as two names.
+2. Walk both avatars into the same room (click the floor, or use the keys).
+3. The **Nearby** chat tab opens between them. Say hello.
+4. Click **Join with camera** in either window. The call bar appears with a tile
+   per person in the room.
+
+## How calls work, and the ceiling
+
+Each room call is a WebRTC mesh: every participant holds one peer connection per
+other participant. The server keeps the roster, decides the mode and relays
+signalling. Media never touches the server.
+
+- **Up to 8 people in a room: video.** Everyone sends audio and video.
+- **Above 8: audio only.** The server switches the room to audio, everyone's
+  camera track stops, and the UI says so.
+- **Calls are scoped to a room.** You only connect to people standing in the same
+  room, and walking out of the room ends your call.
+- **coturn is included** in `docker-compose.yml` for NAT traversal on a normal
+  VPS. Point `TURN_URL` at your server to use it.
+
+A mesh is the right shape for a company of tens in rooms of a handful. A room of
+thirty on one call would need an SFU, which is on the roadmap.
+
+## Configuration
+
+Everything is an environment variable, read at start up.
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `PORT` | `8080` | Port the app listens on. |
+| `OFFICE_NAME` | `Acme Studio` | Name in the top bar. |
+| `OWNER_NAME` | empty | The person with this name owns the floor plan. Empty means the first person to sign in owns it. |
+| `DATA_DIR` | `./data` | Where accounts and the saved floor plan are written. |
+| `PROXIMITY_RADIUS` | `130` | How close two avatars must be, in floor pixels, before chat opens. |
+| `TURN_URL` | empty | Your TURN server, e.g. `turn:office.example.com:3478`. Needed for calls between networks. |
+| `TURN_USERNAME` | `office` | TURN username; must match the coturn service. |
+| `TURN_PASSWORD` | `change-this-turn-password` | TURN password. **Change it before deploying.** |
+| `STUN_URL` | empty | Optional extra STUN server. |
+
+Accounts are a name and an optional password. No email, no OAuth, no invites: a
+team can try it in a minute. Passwords are stored as scrypt hashes in
+`data/users.json`.
+
+## Architecture
+
+```
+browser ──HTTP──▶ Node server ──▶ data/users.json, data/office.json
+   │                  │
+   └──WebSocket───────┘  presence, movement, chat, call roster, WebRTC signalling
+   │
+   └──WebRTC (peer to peer, DTLS-SRTP) ── another browser in the same room
+```
+
+- **One process.** `server/index.js` serves the static client, a small JSON API
+  and the WebSocket on the same port. No database, no queue, no sidecar.
+- **Shared movement rules.** `shared/collision.js` builds walls from the room
+  rectangles (doorways are gaps in the wall) and resolves a step. The browser uses
+  it to predict, the server uses it to accept or reject, so the two cannot
+  disagree about where a wall is.
+- **Pure presence logic.** `server/presence.js` is plain data in, plain values
+  out: join, leave, status, position, who is near whom. That is why the room and
+  proximity rules are unit-testable without a socket.
+- **Thin realtime layer.** `server/realtime.js` owns sockets, broadcasts position
+  deltas at 12 Hz, tells only the people whose neighbours changed, and enforces
+  the chat channel rules (a direct message needs both people close; a room
+  channel needs you in that room).
+- **Calls.** `server/media.js` keeps the roster and the video ceiling;
+  `web/media.js` builds the mesh. Transceivers are created up front, so mute,
+  camera off and an audio-only room never need a renegotiation.
+- **State on disk** is two JSON files: accounts and the floor plan. Restarting
+  the server keeps the office; nothing else is stored.
+
+Files worth knowing:
+
+```
+office.json          the default floor plan (rooms, desks, props, doorways)
+shared/              geometry, collision, layout validation, channel ids
+server/              http + api, websocket, presence, chat rules, media roster
+web/                 canvas renderer, chat and call UI, WebRTC mesh
+test/                unit tests and end-to-end socket tests
+scripts/screenshot.mjs  real-browser proof: two participants, video, chat
+```
+
+### Testing
+
+```bash
+npm test     # node:test: collision, presence, chat rules, media roster, sockets
+npm run lint # eslint
+npm run check   # lint, tests and a build
+```
+
+`npm run screenshot` is the honest one: it starts a real server, drives two real
+Chrome profiles with fake camera and microphone devices, walks both avatars into
+a room, checks that the proximity chat opens, that a call connects with video
+flowing both ways, that muting and camera off actually stop the media (measured
+in bytes at the other peer), that leaving releases the devices, and that a third
+person who denies camera and microphone still works. It writes the screenshot
+above.
+
+### Deploying to one small server
+
+See [docs/DEPLOY.md](docs/DEPLOY.md) for a copy-paste path: a VPS, Docker
+Compose, Caddy for TLS, coturn with the right ports open, and the environment
+variables to set. A 2 vCPU / 2 GB server handles a normal company; the load is
+presence messages and signalling, because media goes peer to peer.
+
+## Roadmap
+
+Voice and video are in v1. Next, in rough order:
+
+- **Screen sharing** in a room call, as one more track on the existing peer
+  connections (`web/media.js` already replaces tracks per sender).
+- **Spatial audio.** Volume falls off with distance inside a room. The server
+  already broadcasts positions and proximity pairs; the client would map distance
+  to a gain node.
+- **An SFU for large rooms.** Above roughly eight people a mesh stops making
+  sense. `server/media.js` is where the mode decision lives, so an SFU becomes a
+  second mode next to `video` and `audio`.
+- **A persistent floor plan editor with desks**, not just rooms.
+- **Rooms that remember conversations** (chat history on disk).
+- **Multiple office instances behind one presence store**, so the server stops
+  being a single process.
+
+Where voice and video plug in, precisely:
+
+1. `server/media.js` decides who is on a call and in which mode.
+2. `server/realtime.js` relays `rtc:signal` between people on the same call.
+3. `web/media.js` owns the peer connections, tracks and mute state.
+4. `web/app.js` (`renderCall`, `maybeShowJoinBar`) owns the tiles and the join
+   prompt.
+
+Adding screen share means a new track on step 3; adding an SFU replaces step 3
+and adds a mode in step 1.
+
+## Contributing
+
+Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for
+how to run the project, the checks a pull request must pass, and the house style.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

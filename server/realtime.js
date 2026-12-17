@@ -1,0 +1,405 @@
+// The WebSocket side of the office: who is connected, where they are, who can
+// hear whom, and which chat messages go to which sockets.
+
+import { WebSocketServer } from 'ws';
+import * as presence from './presence.js';
+import * as media from './media.js';
+import {
+  OFFICE_CHANNEL,
+  appendMessage,
+  channelMessages,
+  channelRecipients,
+  createHistory,
+  dmChannelId,
+  initialChannels,
+  resolveChannel,
+  roomChannelId,
+} from './chat.js';
+
+const MAX_MESSAGE_BYTES = 8 * 1024;
+const MAX_BODY_LENGTH = 2000;
+
+export function createRealtime({ store, config, sessions, officeName, logger = console }) {
+  const state = presence.createPresence(store.getLayout(), { proximityRadius: config.proximityRadius });
+  const calls = media.createMediaState();
+  const history = createHistory(config.historyLimit);
+  const socketsByUser = new Map();
+  const nearByUser = new Map();
+  const moved = new Set();
+  let wss = null;
+  let ticker = null;
+  let heartbeat = null;
+
+  function send(ws, payload) {
+    if (ws.readyState === 1) ws.send(JSON.stringify(payload));
+  }
+
+  function socketsFor(userId) {
+    return socketsByUser.get(userId) ?? new Set();
+  }
+
+  function sendToUsers(userIds, payload) {
+    const seen = new Set();
+    for (const userId of userIds) {
+      if (seen.has(userId)) continue;
+      seen.add(userId);
+      for (const ws of socketsFor(userId)) send(ws, payload);
+    }
+  }
+
+  function broadcastAll(payload) {
+    for (const ws of wss?.clients ?? []) send(ws, payload);
+  }
+
+  function avatarsPayload() {
+    return { t: 'avatars', avatars: presence.snapshot(state) };
+  }
+
+  function nearList(userId) {
+    return presence.nearbyIds(state, userId);
+  }
+
+  // Roster for one room's call, with the names and colours the tiles need.
+  function callState(roomId) {
+    const mode = media.roomMode(calls, roomId);
+    if (!mode) return { t: 'call:state', roomId, mode: null, peers: [] };
+    const peers = media.callMembers(calls, roomId).map(({ userId, wantsVideo }) => {
+      const user = presence.getUser(state, userId);
+      return {
+        id: userId,
+        name: user?.name ?? 'Someone',
+        color: user?.color ?? '#4f7cff',
+        video: Boolean(wantsVideo) && mode === 'video',
+        audio: user ? user.status !== 'away' : true,
+      };
+    });
+    return { t: 'call:state', roomId, mode, limit: media.VIDEO_PARTICIPANT_LIMIT, peers };
+  }
+
+  function broadcastCallState(roomId) {
+    broadcastAll(callState(roomId));
+  }
+
+  // Walking out of a room, or a room being deleted, hangs up that call.
+  function reconcileCalls() {
+    const touched = new Set();
+    for (const user of state.users.values()) {
+      for (const [roomId, call] of [...calls.calls.entries()]) {
+        if (call.has(user.id) && user.roomId !== roomId) {
+          media.leaveCall(calls, roomId, user.id);
+          touched.add(roomId);
+          sendToUsers([user.id], { t: 'call:left', roomId, reason: 'You left the room' });
+        }
+      }
+    }
+    for (const roomId of touched) broadcastCallState(roomId);
+    return touched;
+  }
+
+  // Recompute who is within earshot and tell only the people whose neighbours
+  // changed. New pairs also get their direct-message history replayed.
+  function refreshProximity({ announce = true } = {}) {
+    const changed = [];
+    for (const userId of state.users.keys()) {
+      const next = nearList(userId);
+      const previous = nearByUser.get(userId) ?? [];
+      const same = next.length === previous.length && next.every((id, index) => id === previous[index]);
+      if (!same) {
+        nearByUser.set(userId, next);
+        changed.push({ userId, next, previous });
+      }
+    }
+
+    if (!announce) return changed;
+
+    for (const { userId, next, previous } of changed) {
+      sendToUsers([userId], { t: 'near', peers: next });
+      for (const peerId of next) {
+        if (previous.includes(peerId)) continue;
+        const channelId = dmChannelId(userId, peerId);
+        sendToUsers([userId], {
+          t: 'chat:history',
+          channelId,
+          messages: channelMessages(history, channelId),
+        });
+      }
+    }
+    return changed;
+  }
+
+  function handleMove(user, ws, message) {
+    if (!Number.isFinite(message.x) || !Number.isFinite(message.y)) return;
+    const before = { x: user.x, y: user.y };
+    const previousRoom = user.roomId;
+    const accepted = presence.setPosition(state, user.id, message.x, message.y, {
+      maxStep: config.maxStepPerMessage,
+    });
+    const roomChanged = presence.getUser(state, user.id)?.roomId !== previousRoom;
+    if (accepted.x !== before.x || accepted.y !== before.y) {
+      moved.add(user.id);
+      // A wall can swallow a step; tell the client so it can re-anchor.
+      if (Math.abs(accepted.x - message.x) > 1 || Math.abs(accepted.y - message.y) > 1) {
+        send(ws, { t: 'correct', x: accepted.x, y: accepted.y });
+      }
+    }
+    if (roomChanged) {
+      // Everyone's people list and call badges depend on which room an avatar is in.
+      broadcastAll(avatarsPayload());
+      reconcileCalls();
+    }
+  }
+
+  function handleChat(user, ws, message) {
+    const body = String(message.body ?? '').trim();
+    if (!body) return;
+    if (body.length > MAX_BODY_LENGTH) {
+      send(ws, { t: 'error', message: `Messages are limited to ${MAX_BODY_LENGTH} characters` });
+      return;
+    }
+
+    const near = nearByUser.get(user.id) ?? [];
+    const channel = resolveChannel(message.channel, {
+      selfId: user.id,
+      roomId: user.roomId,
+      near,
+    });
+    if (channel.error) {
+      send(ws, { t: 'error', message: channel.error });
+      return;
+    }
+
+    const entry = {
+      id: `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`,
+      channelId: channel.id,
+      kind: channel.kind,
+      fromId: user.id,
+      fromName: user.name,
+      body,
+      ts: new Date().toISOString(),
+    };
+    appendMessage(history, channel.id, entry);
+    sendToUsers(channelRecipients(channel, state), { t: 'chat', channelId: channel.id, message: entry });
+  }
+
+  function handleCallJoin(user, ws, message) {
+    if (!user.roomId) {
+      send(ws, { t: 'error', message: 'Walk into a room before joining its call' });
+      return;
+    }
+    const wantsVideo = message.mode !== 'audio';
+    const result = media.joinCall(calls, { roomId: user.roomId, userId: user.id, wantsVideo });
+    if (result.error) {
+      send(ws, { t: 'error', message: result.error });
+      return;
+    }
+    // Everyone in the room learns the roster changed, including the newcomer,
+    // whose client uses it to decide who dials whom.
+    sendToUsers([user.id], { t: 'call:joined', roomId: user.roomId, mode: result.mode });
+    broadcastCallState(user.roomId);
+  }
+
+  function handleCallLeave(user, ws, message) {
+    const roomId = user.roomId;
+    const left = media.leaveCall(calls, roomId, user.id);
+    media.leaveEveryCall(calls, user.id);
+    if (left || message?.roomId) {
+      broadcastCallState(roomId);
+      send(ws, { t: 'call:left', roomId, reason: 'You left the call' });
+    }
+  }
+
+  function handleCallTracks(user, ws, message) {
+    if (!user.roomId) return;
+    media.setTrackFlags(calls, user.roomId, user.id, {
+      video: typeof message.video === 'boolean' ? message.video : undefined,
+      audio: typeof message.audio === 'boolean' ? message.audio : undefined,
+    });
+    broadcastCallState(user.roomId);
+  }
+
+  // Pure signalling relay: an offer, answer or ICE candidate for one peer.
+  function handleSignal(user, ws, message) {
+    const to = String(message.to ?? '');
+    if (!to || !media.shareACall(calls, user.id, to)) {
+      send(ws, { t: 'error', message: 'That person is not on your call' });
+      return;
+    }
+    sendToUsers([to], { t: 'rtc:signal', from: user.id, signal: message.signal });
+  }
+
+  function handleConnection(ws, request) {
+    const url = new URL(request.url, 'http://localhost');
+    const token = url.searchParams.get('token') ?? '';
+    const session = sessions.get(token);
+    const user = session ? store.getUser(session.userId) : null;
+    if (!user) {
+      ws.close(4401, 'unauthorized');
+      return;
+    }
+
+    presence.addUser(state, { id: user.id, name: user.name, color: user.color });
+    if (!socketsByUser.has(user.id)) socketsByUser.set(user.id, new Set());
+    socketsByUser.get(user.id).add(ws);
+    nearByUser.set(user.id, presence.nearbyIds(state, user.id));
+
+    const avatar = presence.getUser(state, user.id);
+    const channels = {};
+    for (const channelId of initialChannels(state, user.id)) {
+      channels[channelId] = channelMessages(history, channelId);
+    }
+
+    send(ws, {
+      t: 'welcome',
+      self: { id: user.id, name: user.name, color: user.color, isOwner: store.isOwner(user.id) },
+      office: store.getLayout(),
+      officeName,
+      proximityRadius: config.proximityRadius,
+      you: { x: avatar.x, y: avatar.y, roomId: avatar.roomId, status: avatar.status },
+      avatars: presence.snapshot(state),
+      channels,
+      near: nearByUser.get(user.id),
+      iceServers: config.iceServers,
+      mediaLimit: media.VIDEO_PARTICIPANT_LIMIT,
+    });
+
+    broadcastAll(avatarsPayload());
+    refreshProximity();
+
+    ws.on('message', (raw) => {
+      if (raw.length > MAX_MESSAGE_BYTES) return;
+      let message;
+      try {
+        message = JSON.parse(raw.toString());
+      } catch {
+        return;
+      }
+      if (!message || typeof message !== 'object') return;
+
+      switch (message.t) {
+        case 'move':
+          handleMove(avatar, ws, message);
+          break;
+        case 'status':
+          try {
+            presence.setStatus(state, user.id, message.status);
+            broadcastAll(avatarsPayload());
+          } catch {
+            send(ws, { t: 'error', message: 'Unknown status' });
+          }
+          break;
+        case 'chat':
+          handleChat(avatar, ws, message);
+          break;
+        case 'call:join':
+          handleCallJoin(avatar, ws, message);
+          break;
+        case 'call:leave':
+          handleCallLeave(avatar, ws, message);
+          break;
+        case 'call:tracks':
+          handleCallTracks(avatar, ws, message);
+          break;
+        case 'rtc:signal':
+          handleSignal(avatar, ws, message);
+          break;
+        case 'ping':
+          send(ws, { t: 'pong' });
+          break;
+        default:
+          break;
+      }
+    });
+
+    ws.on('close', () => {
+      const set = socketsByUser.get(user.id);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) socketsByUser.delete(user.id);
+      }
+      if (!socketsByUser.has(user.id)) {
+        const callRooms = media.leaveEveryCall(calls, user.id);
+        presence.removeUser(state, user.id);
+        nearByUser.delete(user.id);
+        broadcastAll(avatarsPayload());
+        refreshProximity();
+        for (const roomId of callRooms) broadcastCallState(roomId);
+      }
+    });
+
+    ws.on('error', (error) => logger.warn?.('websocket error', error?.message));
+  }
+
+  function attach(server) {
+    wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_MESSAGE_BYTES });
+    wss.on('connection', handleConnection);
+    return wss;
+  }
+
+  function start() {
+    if (ticker) return;
+    ticker = setInterval(() => {
+      refreshProximity();
+      if (moved.size > 0) {
+        const items = [];
+        for (const userId of moved) {
+          const user = presence.getUser(state, userId);
+          if (user) items.push([user.id, Math.round(user.x * 10) / 10, Math.round(user.y * 10) / 10]);
+        }
+        moved.clear();
+        if (items.length > 0) broadcastAll({ t: 'move', items });
+      }
+    }, config.tickMs);
+    ticker.unref?.();
+
+    heartbeat = setInterval(() => {
+      for (const ws of wss?.clients ?? []) {
+        if (ws.isAlive === false) {
+          ws.terminate();
+          continue;
+        }
+        ws.isAlive = false;
+        ws.ping();
+      }
+    }, 30000);
+    heartbeat.unref?.();
+    wss?.on('connection', (ws) => {
+      ws.isAlive = true;
+      ws.on('pong', () => {
+        ws.isAlive = true;
+      });
+    });
+  }
+
+  function stop() {
+    clearInterval(ticker);
+    clearInterval(heartbeat);
+    ticker = null;
+    heartbeat = null;
+    for (const ws of wss?.clients ?? []) ws.terminate();
+    wss?.close();
+  }
+
+  // Called after the owner saves a new floor plan.
+  function applyLayout(layout) {
+    presence.setLayout(state, layout);
+    nearByUser.clear();
+    broadcastAll({ t: 'office', office: layout });
+    broadcastAll(avatarsPayload());
+    refreshProximity();
+    reconcileCalls();
+    return layout;
+  }
+
+  function stats() {
+    return {
+      online: presence.onlineCount(state),
+      rooms: state.layout.rooms.length,
+      channels: history.byChannel.size,
+      officeChannel: OFFICE_CHANNEL,
+      roomChannels: state.layout.rooms.map((room) => roomChannelId(room.id)),
+      calls: [...calls.calls.entries()].map(([roomId, call]) => ({ roomId, size: call.size, mode: media.roomMode(calls, roomId) })),
+    };
+  }
+
+  return { attach, start, stop, applyLayout, stats, state, history, calls };
+}

@@ -1,0 +1,7 @@
+node_modules
+public
+data
+.git
+.github
+docs/*.png
+*.log

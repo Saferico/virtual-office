@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Virtual Office</title>
+    <meta name="description" content="Turn your company into a virtual office in the browser." />
+    <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="login" class="overlay">
+      <form id="login-form" class="card" autocomplete="on">
+        <h1>Virtual Office</h1>
+        <p class="muted">
+          Pick a name to walk in. A password is optional: set one and the same name always comes back to you.
+        </p>
+        <label for="login-name">Your name</label>
+        <input id="login-name" name="name" required maxlength="32" autocomplete="nickname" placeholder="Ada Lovelace" />
+        <label for="login-password">Password <span class="muted">(optional)</span></label>
+        <input id="login-password" name="password" type="password" maxlength="200" autocomplete="current-password" placeholder="leave empty to try it out" />
+        <button type="submit" id="login-submit">Enter the office</button>
+        <p id="login-error" class="error" role="alert"></p>
+      </form>
+    </div>
+
+    <main id="app" hidden>
+      <header class="topbar">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true"></span>
+          <span id="office-name">Office</span>
+        </div>
+        <div class="me">
+          <span class="dot" id="me-dot" data-status="available"></span>
+          <span id="me-name"></span>
+          <select id="status-select" aria-label="Your status">
+            <option value="available">Available</option>
+            <option value="busy">Busy</option>
+            <option value="away">Away</option>
+          </select>
+          <button id="edit-toggle" class="ghost" hidden>Edit floor plan</button>
+          <button id="sign-out" class="ghost">Sign out</button>
+        </div>
+      </header>
+
+      <div class="layout">
+        <section class="stage">
+          <canvas id="office"></canvas>
+          <p class="hint" id="hint">WASD or arrow keys to walk. Click the floor to walk there.</p>
+        </section>
+
+        <aside class="sidebar">
+          <section class="panel people">
+            <h2>People <span id="online-count" class="pill">0</span></h2>
+            <ul id="people-list" class="people-list"></ul>
+          </section>
+
+          <section class="panel call" id="call-panel" hidden>
+            <div class="call-head">
+              <strong id="call-title">Call</strong>
+              <span id="call-mode" class="pill">video</span>
+            </div>
+            <div id="call-tiles" class="call-tiles"></div>
+            <div class="call-actions">
+              <button id="call-mute" class="ghost">Mute</button>
+              <button id="call-camera" class="ghost">Camera off</button>
+              <button id="call-leave" class="ghost danger">Leave</button>
+            </div>
+            <p id="call-note" class="note"></p>
+          </section>
+
+          <section class="panel chat">
+            <div class="tabs" role="tablist">
+              <button class="tab" data-tab="dm" id="tab-dm" role="tab">Nearby</button>
+              <button class="tab" data-tab="room" id="tab-room" role="tab">Room</button>
+              <button class="tab" data-tab="office" id="tab-office" role="tab">Office</button>
+            </div>
+            <p id="chat-context" class="chat-context"></p>
+            <ul id="messages" class="messages"></ul>
+            <form id="chat-form" class="chat-form">
+              <input id="chat-input" maxlength="2000" autocomplete="off" placeholder="Say something" aria-label="Message" />
+              <button type="submit">Send</button>
+            </form>
+          </section>
+        </aside>
+      </div>
+
+      <aside id="editor" class="editor" hidden>
+        <h2>Floor plan</h2>
+        <p class="muted">Drag on the floor to draw a room. Click a room to rename it, change its door or remove it.</p>
+        <div class="editor-actions">
+          <button id="editor-draw">Draw room</button>
+          <button id="editor-done" class="ghost">Done</button>
+        </div>
+        <ul id="editor-rooms" class="editor-rooms"></ul>
+        <p id="editor-error" class="error" role="alert"></p>
+      </aside>
+
+      <div id="toast" class="toast" hidden></div>
+      <div id="join-bar" class="join-bar" hidden>
+        <span id="join-text"></span>
+        <button id="join-camera">Join with camera</button>
+        <button id="join-audio" class="ghost">Audio only</button>
+        <button id="join-dismiss" class="ghost">Not now</button>
+      </div>
+    </main>
+
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>

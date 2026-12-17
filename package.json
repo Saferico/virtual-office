@@ -1,0 +1,37 @@
+{
+  "name": "virtual-office",
+  "version": "1.0.0",
+  "description": "Turn your company into a virtual office in the browser: a 2D floor plan, avatars you walk around with, live presence and chat that opens when you get close. Self-hosted, no paid services.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "main": "server/index.js",
+  "keywords": [
+    "virtual-office",
+    "remote-work",
+    "presence",
+    "websockets",
+    "self-hosted",
+    "proximity-chat"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node server/index.js",
+    "dev": "node scripts/dev.mjs",
+    "lint": "eslint .",
+    "test": "node --test test/*.test.js",
+    "check": "npm run lint && npm test && npm run build",
+    "screenshot": "node scripts/screenshot.mjs"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.14.0",
+    "esbuild": "^0.24.0",
+    "eslint": "^9.14.0",
+    "puppeteer-core": "^23.9.0"
+  }
+}

@@ -1,0 +1,42 @@
+# One command: docker compose up --build
+#
+# `office` is the app. `coturn` is the STUN/TURN server that lets camera and
+# microphone streams cross NAT, which is what makes calls work on a normal VPS.
+services:
+  office:
+    build: .
+    restart: unless-stopped
+    ports:
+      - '${PORT:-8080}:8080'
+    environment:
+      PORT: 8080
+      DATA_DIR: /app/data
+      OFFICE_NAME: ${OFFICE_NAME:-Acme Studio}
+      OWNER_NAME: ${OWNER_NAME:-}
+      PROXIMITY_RADIUS: ${PROXIMITY_RADIUS:-130}
+      # Point this at your server, e.g. turn:office.example.com:3478
+      TURN_URL: ${TURN_URL:-}
+      TURN_USERNAME: ${TURN_USERNAME:-office}
+      TURN_PASSWORD: ${TURN_PASSWORD:-change-this-turn-password}
+      STUN_URL: ${STUN_URL:-}
+    volumes:
+      - ./data:/app/data
+    depends_on:
+      - coturn
+
+  coturn:
+    image: coturn/coturn:4.6.2
+    restart: unless-stopped
+    # TURN wants the host network so the relay port range is reachable.
+    network_mode: host
+    command:
+      - --log-file=stdout
+      - --lt-cred-mech
+      - --fingerprint
+      - --no-cli
+      - --realm=${TURN_REALM:-virtual-office}
+      - --user=${TURN_USERNAME:-office}:${TURN_PASSWORD:-change-this-turn-password}
+      - --min-port=${TURN_MIN_PORT:-49160}
+      - --max-port=${TURN_MAX_PORT:-49200}
+      - --listening-port=${TURN_PORT:-3478}
+      - --external-ip=${PUBLIC_IP:-}

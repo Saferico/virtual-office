@@ -1,0 +1,293 @@
+// End-to-end checks over a real HTTP server and real WebSocket clients: join,
+// movement, proximity chat, room chat, calls and signalling.
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { connectSocket, signIn, startTestServer } from './helpers.js';
+
+async function withServer(fn) {
+  const server = await startTestServer();
+  try {
+    await fn(server);
+  } finally {
+    await server.app.close();
+  }
+}
+
+test('health, sign in and sessions', async () => {
+  await withServer(async ({ url }) => {
+    const health = await fetch(`${url}/healthz`).then((response) => response.json());
+    assert.equal(health.ok, true);
+
+    const first = await signIn(url, 'Ada', 'correct horse');
+    assert.equal(first.user.name, 'Ada');
+    assert.equal(first.user.isOwner, true, 'the first person to sign in owns the office');
+    assert.ok(first.token);
+
+    const again = await signIn(url, 'Ada', 'correct horse');
+    assert.equal(again.user.id, first.user.id);
+
+    const denied = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Ada', password: 'wrong' }),
+    });
+    assert.equal(denied.status, 401);
+
+    const taken = await fetch(`${url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Ada', password: '' }),
+    });
+    assert.equal(taken.status, 401, 'a name with a password cannot be claimed without it');
+
+    const me = await fetch(`${url}/api/session`, { headers: { authorization: `Bearer ${first.token}` } }).then((r) => r.json());
+    assert.equal(me.user.name, 'Ada');
+  });
+});
+
+test('a socket without a valid token is closed with 4401', async () => {
+  await withServer(async ({ port }) => {
+    const client = connectSocket(port, 'not-a-real-token');
+    const closed = await client.closed;
+    assert.equal(closed.code, 4401);
+  });
+});
+
+test('two people see each other, and proximity opens a direct chat', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+
+    const adaSocket = connectSocket(port, ada.token);
+    await adaSocket.ready;
+    const welcome = await adaSocket.waitFor((message) => message.t === 'welcome', { label: 'welcome' });
+    assert.equal(welcome.office.rooms.length, 2);
+    assert.equal(welcome.avatars.length, 1);
+
+    const boSocket = connectSocket(port, bo.token);
+    await boSocket.ready;
+    const boWelcome = await boSocket.waitFor((message) => message.t === 'welcome', { label: 'welcome' });
+    assert.equal(boWelcome.avatars.length, 2, 'both avatars are in the office');
+
+    const seenByAda = await adaSocket.waitFor(
+      (message) => message.t === 'avatars' && message.avatars.length === 2,
+      { label: 'ada sees bo' },
+    );
+    assert.ok(seenByAda.avatars.some((avatar) => avatar.name === 'Bo'));
+
+    const near = await adaSocket.waitFor((message) => message.t === 'near', { label: 'near' });
+    assert.deepEqual(near.peers, [bo.user.id]);
+
+    adaSocket.send({ t: 'chat', channel: { kind: 'dm', peerId: bo.user.id }, body: 'hello from across the desk' });
+    const delivered = await boSocket.waitFor(
+      (message) => message.t === 'chat' && message.message.body === 'hello from across the desk',
+      { label: 'direct message' },
+    );
+    assert.equal(delivered.channelId, `dm:${[ada.user.id, bo.user.id].sort().join('|')}`);
+    assert.equal(delivered.message.fromName, 'Ada');
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('movement is broadcast, and walls still apply on the server', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+
+    adaSocket.send({ t: 'move', x: 300, y: 150 });
+    const moved = await boSocket.waitFor(
+      (message) => message.t === 'move' && message.items.some(([id]) => id === ada.user.id),
+      { label: 'move broadcast' },
+    );
+    const [, firstX, firstY] = moved.items.find(([id]) => id === ada.user.id);
+    assert.ok(firstX > 150 && firstX <= 241, `one message may move at most 90px, got ${firstX}`);
+    assert.ok(Math.abs(firstY - 150) < 20);
+
+    for (let i = 0; i < 3; i += 1) adaSocket.send({ t: 'move', x: 300, y: 150 });
+    const arrived = await boSocket.waitFor(
+      (message) => message.t === 'move' && message.items.some(([id, x]) => id === ada.user.id && Math.abs(x - 300) < 20),
+      { label: 'avatar arrives' },
+    );
+    assert.ok(arrived);
+
+    // Studio has no doors in the test layout, so walking into the wall is refused.
+    for (let i = 0; i < 12; i += 1) adaSocket.send({ t: 'move', x: 700, y: 150 });
+    const correction = await adaSocket.waitFor((message) => message.t === 'correct', { label: 'wall correction' });
+    assert.ok(correction.x < 360, 'the server kept the avatar inside the studio');
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('room and office channels only reach the right people', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+
+    adaSocket.send({ t: 'chat', channel: { kind: 'room' }, body: 'standup in five' });
+    const roomMessage = await boSocket.waitFor(
+      (message) => message.t === 'chat' && message.message.body === 'standup in five',
+      { label: 'room message' },
+    );
+    assert.equal(roomMessage.channelId, 'room:studio');
+
+    // Walk into the other room; the studio channel should stop reaching us.
+    for (let i = 0; i < 6; i += 1) boSocket.send({ t: 'move', x: 500, y: 150 });
+    await boSocket.waitFor(
+      (message) => message.t === 'avatars' && message.avatars.some((avatar) => avatar.id === bo.user.id && avatar.roomId === 'den'),
+      { label: 'bo walks into the den' },
+    );
+
+    adaSocket.send({ t: 'chat', channel: { kind: 'room' }, body: 'second room message' });
+    await new Promise((resolve) => setTimeout(resolve, 250));
+    assert.ok(
+      !boSocket.messages.some((message) => message.t === 'chat' && message.message.body === 'second room message'),
+      'someone in another room does not receive the studio channel',
+    );
+
+    boSocket.send({ t: 'chat', channel: { kind: 'room', roomId: 'studio' }, body: 'wrong room' });
+    const refusal = await boSocket.waitFor(
+      (message) => message.t === 'error' && /only post in the room/.test(message.message),
+      { label: 'wrong room refusal' },
+    );
+    assert.ok(refusal);
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('a call is scoped to the room and relays signalling between its members', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    const adaWelcome = await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+    assert.equal(adaWelcome.mediaLimit, 8);
+
+    adaSocket.send({ t: 'call:join', mode: 'video' });
+    const adaJoined = await adaSocket.waitFor((message) => message.t === 'call:joined', { label: 'call joined' });
+    assert.equal(adaJoined.mode, 'video');
+
+    boSocket.send({ t: 'call:join', mode: 'video' });
+    const roster = await boSocket.waitFor(
+      (message) => message.t === 'call:state' && message.peers.length === 2,
+      { label: 'two person roster' },
+    );
+    assert.equal(roster.roomId, 'studio');
+    assert.equal(roster.mode, 'video');
+
+    adaSocket.send({ t: 'rtc:signal', to: bo.user.id, signal: { description: { type: 'offer', sdp: 'fake-offer' } } });
+    const signal = await boSocket.waitFor((message) => message.t === 'rtc:signal', { label: 'signal relay' });
+    assert.equal(signal.from, ada.user.id);
+    assert.equal(signal.signal.description.sdp, 'fake-offer');
+
+    boSocket.send({ t: 'call:leave' });
+    const afterLeave = await adaSocket.waitFor(
+      (message) => message.t === 'call:state' && message.peers.length === 1,
+      { label: 'roster shrinks' },
+    );
+    assert.equal(afterLeave.peers[0].id, ada.user.id);
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('walking out of a room ends that call', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const adaSocket = connectSocket(port, ada.token);
+    await adaSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+
+    adaSocket.send({ t: 'call:join', mode: 'video' });
+    await adaSocket.waitFor((message) => message.t === 'call:joined');
+
+    for (let i = 0; i < 10; i += 1) adaSocket.send({ t: 'move', x: 500, y: 150 });
+    const left = await adaSocket.waitFor((message) => message.t === 'call:left', { label: 'call ended by leaving' });
+    assert.match(left.reason, /left the room/);
+
+    adaSocket.close();
+  });
+});
+
+test('only the owner can change the floor plan, and invalid plans are refused', async () => {
+  await withServer(async ({ url }) => {
+    const owner = await signIn(url, 'Ada');
+    const guest = await signIn(url, 'Bo');
+    const office = await fetch(`${url}/api/office`).then((response) => response.json());
+
+    const renamed = {
+      ...office.office,
+      rooms: office.office.rooms.map((room) => (room.id === 'studio' ? { ...room, name: 'War room' } : room)),
+    };
+
+    const forbidden = await fetch(`${url}/api/office`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${guest.token}` },
+      body: JSON.stringify({ office: renamed }),
+    });
+    assert.equal(forbidden.status, 403);
+
+    const saved = await fetch(`${url}/api/office`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({ office: renamed }),
+    });
+    assert.equal(saved.status, 200);
+    assert.equal((await saved.json()).office.rooms[0].name, 'War room');
+
+    const invalid = await fetch(`${url}/api/office`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${owner.token}` },
+      body: JSON.stringify({ office: { width: 800, height: 600, rooms: [{ id: 'x', name: '', type: 'nope', x: -10, y: 0, w: 10, h: 10 }] } }),
+    });
+    assert.equal(invalid.status, 422);
+    const body = await invalid.json();
+    assert.ok(Array.isArray(body.errors) && body.errors.length > 0);
+  });
+});
+
+test('a disconnect removes the avatar for everyone else', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+    await adaSocket.waitFor((message) => message.t === 'avatars' && message.avatars.length === 2);
+
+    boSocket.close();
+    const after = await adaSocket.waitFor(
+      (message) => message.t === 'avatars' && message.avatars.length === 1,
+      { label: 'bo disappears' },
+    );
+    assert.equal(after.avatars[0].name, 'Ada');
+
+    adaSocket.close();
+  });
+});

@@ -1,0 +1,127 @@
+{
+  "width": 1600,
+  "height": 1000,
+  "spawn": { "x": 200, "y": 170 },
+  "rooms": [
+    {
+      "id": "lobby",
+      "name": "Lobby",
+      "type": "lobby",
+      "x": 40,
+      "y": 40,
+      "w": 360,
+      "h": 260,
+      "doors": [{ "side": "e", "offset": 90, "width": 110 }]
+    },
+    {
+      "id": "engineering",
+      "name": "Engineering",
+      "type": "open",
+      "x": 440,
+      "y": 40,
+      "w": 560,
+      "h": 360,
+      "doors": [
+        { "side": "w", "offset": 130, "width": 110 },
+        { "side": "s", "offset": 220, "width": 120 }
+      ]
+    },
+    {
+      "id": "design",
+      "name": "Design Studio",
+      "type": "open",
+      "x": 1040,
+      "y": 40,
+      "w": 520,
+      "h": 360,
+      "doors": [
+        { "side": "w", "offset": 140, "width": 110 },
+        { "side": "s", "offset": 220, "width": 120 }
+      ]
+    },
+    {
+      "id": "focus",
+      "name": "Focus Room",
+      "type": "meeting",
+      "x": 40,
+      "y": 340,
+      "w": 360,
+      "h": 260,
+      "doors": [{ "side": "e", "offset": 90, "width": 110 }]
+    },
+    {
+      "id": "kitchen",
+      "name": "Kitchen & Lounge",
+      "type": "kitchen",
+      "x": 440,
+      "y": 440,
+      "w": 520,
+      "h": 520,
+      "doors": [
+        { "side": "n", "offset": 220, "width": 120 },
+        { "side": "w", "offset": 220, "width": 110 },
+        { "side": "e", "offset": 220, "width": 110 }
+      ]
+    },
+    {
+      "id": "quiet",
+      "name": "Quiet Office",
+      "type": "office",
+      "x": 40,
+      "y": 640,
+      "w": 360,
+      "h": 320,
+      "doors": [{ "side": "e", "offset": 120, "width": 110 }]
+    },
+    {
+      "id": "boardroom",
+      "name": "Boardroom",
+      "type": "meeting",
+      "x": 1040,
+      "y": 440,
+      "w": 520,
+      "h": 260,
+      "doors": [
+        { "side": "w", "offset": 90, "width": 110 },
+        { "side": "s", "offset": 220, "width": 120 }
+      ]
+    },
+    {
+      "id": "library",
+      "name": "Library",
+      "type": "lounge",
+      "x": 1040,
+      "y": 740,
+      "w": 520,
+      "h": 220,
+      "doors": [
+        { "side": "n", "offset": 220, "width": 120 },
+        { "side": "w", "offset": 60, "width": 110 }
+      ]
+    }
+  ],
+  "desks": [
+    { "id": "d1", "label": "Ava", "x": 500, "y": 110 },
+    { "id": "d2", "label": "Noah", "x": 660, "y": 110 },
+    { "id": "d3", "label": "Mira", "x": 820, "y": 110 },
+    { "id": "d4", "label": "Sam", "x": 500, "y": 240 },
+    { "id": "d5", "label": "Jo", "x": 660, "y": 240 },
+    { "id": "d6", "label": "Kai", "x": 820, "y": 240 },
+    { "id": "d7", "label": "Design 1", "x": 1120, "y": 140 },
+    { "id": "d8", "label": "Design 2", "x": 1300, "y": 140 },
+    { "id": "d9", "label": "Design 3", "x": 1120, "y": 270 },
+    { "id": "d10", "label": "Reception", "x": 110, "y": 90 },
+    { "id": "d11", "label": "Quiet desk", "x": 100, "y": 720 }
+  ],
+  "props": [
+    { "id": "p1", "kind": "counter", "x": 470, "y": 850, "w": 240, "h": 60 },
+    { "id": "p2", "kind": "sofa", "x": 760, "y": 760, "w": 160, "h": 70 },
+    { "id": "p3", "kind": "table", "x": 1150, "y": 520, "w": 300, "h": 110 },
+    { "id": "p4", "kind": "whiteboard", "x": 1200, "y": 450, "w": 200, "h": 18 },
+    { "id": "p5", "kind": "plant", "x": 60, "y": 260, "w": 40, "h": 40 },
+    { "id": "p6", "kind": "plant", "x": 1500, "y": 60, "w": 40, "h": 40 },
+    { "id": "p7", "kind": "plant", "x": 60, "y": 900, "w": 40, "h": 40 },
+    { "id": "p8", "kind": "table", "x": 1100, "y": 800, "w": 240, "h": 90 },
+    { "id": "p9", "kind": "sofa", "x": 1390, "y": 800, "w": 70, "h": 140 }
+  ]
+}
