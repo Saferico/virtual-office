@@ -16,10 +16,14 @@ import {
   roomChannelId,
 } from './chat.js';
 
-const MAX_MESSAGE_BYTES = 8 * 1024;
+// WebRTC offers and answers travel over this socket. A browser's SDP for audio
+// plus video with every codec it supports is routinely 6-10 KB before JSON
+// escaping, so an 8 KB cap made the socket close mid-handshake (ws closes with
+// 1009 when a frame exceeds maxPayload). Chat bodies keep their own limit.
+const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_BODY_LENGTH = 2000;
 
-export function createRealtime({ store, config, sessions, officeName, logger = console }) {
+export function createRealtime({ store, config, authenticate, officeName, logger = console }) {
   const state = presence.createPresence(store.getLayout(), { proximityRadius: config.proximityRadius });
   const calls = media.createMediaState();
   const history = createHistory(config.historyLimit);
@@ -63,21 +67,29 @@ export function createRealtime({ store, config, sessions, officeName, logger = c
   function callState(roomId) {
     const mode = media.roomMode(calls, roomId);
     if (!mode) return { t: 'call:state', roomId, mode: null, peers: [] };
-    const peers = media.callMembers(calls, roomId).map(({ userId, wantsVideo }) => {
+    const peers = media.callMembers(calls, roomId).map(({ userId, wantsVideo, audioOn }) => {
       const user = presence.getUser(state, userId);
       return {
         id: userId,
         name: user?.name ?? 'Someone',
         color: user?.color ?? '#4f7cff',
         video: Boolean(wantsVideo) && mode === 'video',
-        audio: user ? user.status !== 'away' : true,
+        // Follows the person's mute button, not their presence status.
+        audio: audioOn !== false,
       };
     });
     return { t: 'call:state', roomId, mode, limit: media.VIDEO_PARTICIPANT_LIMIT, peers };
   }
 
   function broadcastCallState(roomId) {
+    if (!roomId) return;
     broadcastAll(callState(roomId));
+  }
+
+  // Every call in progress, so a newcomer sees who is on a call and gets the
+  // join prompt without waiting for the next roster change.
+  function activeCalls() {
+    return [...calls.calls.keys()].map((roomId) => callState(roomId));
   }
 
   // Walking out of a room, or a room being deleted, hangs up that call.
@@ -198,13 +210,13 @@ export function createRealtime({ store, config, sessions, officeName, logger = c
     broadcastCallState(user.roomId);
   }
 
-  function handleCallLeave(user, ws, message) {
-    const roomId = user.roomId;
-    const left = media.leaveCall(calls, roomId, user.id);
-    media.leaveEveryCall(calls, user.id);
-    if (left || message?.roomId) {
-      broadcastCallState(roomId);
-      send(ws, { t: 'call:left', roomId, reason: 'You left the call' });
+  function handleCallLeave(user, ws) {
+    // Leave every call, not just the one in the current room, and tell each
+    // room whose roster changed.
+    const rooms = media.leaveEveryCall(calls, user.id);
+    for (const roomId of rooms) broadcastCallState(roomId);
+    if (rooms.length > 0) {
+      send(ws, { t: 'call:left', roomId: rooms[0], reason: 'You left the call' });
     }
   }
 
@@ -220,7 +232,8 @@ export function createRealtime({ store, config, sessions, officeName, logger = c
   // Pure signalling relay: an offer, answer or ICE candidate for one peer.
   function handleSignal(user, ws, message) {
     const to = String(message.to ?? '');
-    if (!to || !media.shareACall(calls, user.id, to)) {
+    if (!message.signal || typeof message.signal !== 'object') return;
+    if (!to || to === user.id || !media.shareACall(calls, user.id, to)) {
       send(ws, { t: 'error', message: 'That person is not on your call' });
       return;
     }
@@ -230,12 +243,16 @@ export function createRealtime({ store, config, sessions, officeName, logger = c
   function handleConnection(ws, request) {
     const url = new URL(request.url, 'http://localhost');
     const token = url.searchParams.get('token') ?? '';
-    const session = sessions.get(token);
-    const user = session ? store.getUser(session.userId) : null;
+    const user = authenticate(token);
     if (!user) {
       ws.close(4401, 'unauthorized');
       return;
     }
+
+    ws.isAlive = true;
+    ws.on('pong', () => {
+      ws.isAlive = true;
+    });
 
     presence.addUser(state, { id: user.id, name: user.name, color: user.color });
     if (!socketsByUser.has(user.id)) socketsByUser.set(user.id, new Set());
@@ -260,6 +277,7 @@ export function createRealtime({ store, config, sessions, officeName, logger = c
       near: nearByUser.get(user.id),
       iceServers: config.iceServers,
       mediaLimit: media.VIDEO_PARTICIPANT_LIMIT,
+      calls: activeCalls(),
     });
 
     broadcastAll(avatarsPayload());
@@ -294,7 +312,7 @@ export function createRealtime({ store, config, sessions, officeName, logger = c
           handleCallJoin(avatar, ws, message);
           break;
         case 'call:leave':
-          handleCallLeave(avatar, ws, message);
+          handleCallLeave(avatar, ws);
           break;
         case 'call:tracks':
           handleCallTracks(avatar, ws, message);
@@ -362,12 +380,6 @@ export function createRealtime({ store, config, sessions, officeName, logger = c
       }
     }, 30000);
     heartbeat.unref?.();
-    wss?.on('connection', (ws) => {
-      ws.isAlive = true;
-      ws.on('pong', () => {
-        ws.isAlive = true;
-      });
-    });
   }
 
   function stop() {

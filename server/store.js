@@ -4,7 +4,13 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import { normalizeLayout, validateLayout } from '../shared/layout.js';
+
+// The async scrypt runs on libuv's thread pool. The sync version blocked the
+// event loop for every sign-in, which froze movement and chat for everyone
+// while somebody typed a password (or guessed at one).
+const scrypt = promisify(crypto.scrypt);
 
 const COLORS = [
   '#4f7cff', '#ff8a4f', '#3ecf8e', '#c77dff',
@@ -33,19 +39,20 @@ function writeJsonAtomic(file, value) {
   fs.renameSync(tmp, file);
 }
 
-export function hashPassword(password) {
+export async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
-  const key = crypto.scryptSync(password, salt, 64);
+  const key = await scrypt(password, salt, 64);
   return `scrypt$${salt.toString('base64')}$${key.toString('base64')}`;
 }
 
-export function verifyPassword(password, stored) {
+export async function verifyPassword(password, stored) {
   if (typeof stored !== 'string') return false;
   const [scheme, saltPart, keyPart] = stored.split('$');
   if (scheme !== 'scrypt' || !saltPart || !keyPart) return false;
   const salt = Buffer.from(saltPart, 'base64');
   const expected = Buffer.from(keyPart, 'base64');
-  const actual = crypto.scryptSync(password ?? '', salt, expected.length);
+  if (expected.length === 0) return false;
+  const actual = await scrypt(password ?? '', salt, expected.length);
   return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
@@ -66,8 +73,8 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '' }) {
   const layoutFile = path.join(dataDir, 'office.json');
 
   const usersState = readJson(usersFile, { users: [], ownerId: null });
-  const users = new Map(usersState.users.map((user) => [user.id, user]));
-  let ownerId = usersState.ownerId ?? null;
+  const users = new Map((Array.isArray(usersState?.users) ? usersState.users : []).map((user) => [user.id, user]));
+  let ownerId = usersState?.ownerId ?? null;
 
   const defaultLayout = normalizeLayout(readJson(defaultLayoutPath, {}));
   const savedLayout = readJson(layoutFile, null);
@@ -87,38 +94,53 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '' }) {
     return [...users.values()].find((user) => user.name.toLowerCase() === target) ?? null;
   }
 
+  // With OWNER_NAME set, the account with that name owns the floor plan, even
+  // if someone else signed in first or the account existed before the variable
+  // was set. Without it, the first account ever created is the owner.
   function isOwner(userId) {
-    return Boolean(userId) && userId === ownerId;
+    if (!userId) return false;
+    if (ownerName) {
+      const user = users.get(userId);
+      return Boolean(user) && user.name.toLowerCase() === ownerName.toLowerCase();
+    }
+    return userId === ownerId;
   }
 
   // Sign in, or create the account on first use. Passwords are optional: an
   // empty password is stored as no password, so a team can try it in a minute.
-  function signIn(rawName, rawPassword) {
+  async function signIn(rawName, rawPassword) {
     const name = cleanName(rawName);
     const password = String(rawPassword ?? '');
     if (password.length > 200) throw new AuthError('That password is too long');
 
     let user = findByName(name);
     if (user) {
-      if (user.hash && !verifyPassword(password, user.hash)) {
+      if (user.hash && !(await verifyPassword(password, user.hash))) {
         throw new AuthError(`That name is taken and the password does not match`, 401);
       }
       if (!user.hash && password) {
-        user.hash = hashPassword(password);
+        const hash = await hashPassword(password);
+        // Someone else may have claimed the account while we were hashing.
+        if (user.hash) throw new AuthError(`That name is taken and the password does not match`, 401);
+        user.hash = hash;
         persistUsers();
       }
     } else {
+      const hash = password ? await hashPassword(password) : null;
+      // Hashing yields to the event loop, so two people can race for one new
+      // name. Whoever lands second signs in to the account the first created.
+      const raced = findByName(name);
+      if (raced) return signIn(rawName, rawPassword);
       if (users.size >= 200) throw new AuthError('This office is full', 403);
       user = {
         id: crypto.randomUUID(),
         name,
         color: pickColor(),
-        hash: password ? hashPassword(password) : null,
+        hash,
         createdAt: new Date().toISOString(),
       };
       users.set(user.id, user);
-      if (!ownerId) ownerId = user.id;
-      if (ownerName && name.toLowerCase() === ownerName.toLowerCase()) ownerId = user.id;
+      if (!ownerId && !ownerName) ownerId = user.id;
       persistUsers();
     }
 

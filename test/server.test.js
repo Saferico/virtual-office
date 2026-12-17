@@ -3,6 +3,8 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 import { connectSocket, signIn, startTestServer } from './helpers.js';
 
 async function withServer(fn) {
@@ -290,4 +292,92 @@ test('a disconnect removes the avatar for everyone else', async () => {
 
     adaSocket.close();
   });
+});
+
+test('a newcomer sees calls already running, and mute shows in the roster', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const adaSocket = connectSocket(port, ada.token);
+    await adaSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+
+    adaSocket.send({ t: 'call:join', mode: 'video' });
+    await adaSocket.waitFor((message) => message.t === 'call:joined');
+    adaSocket.send({ t: 'call:tracks', audio: false, video: true });
+    const muted = await adaSocket.waitFor(
+      (message) => message.t === 'call:state' && message.peers[0]?.audio === false,
+      { label: 'muted roster' },
+    );
+    assert.equal(muted.peers[0].video, true);
+
+    const bo = await signIn(url, 'Bo');
+    const boSocket = connectSocket(port, bo.token);
+    await boSocket.ready;
+    const welcome = await boSocket.waitFor((message) => message.t === 'welcome');
+    assert.equal(welcome.calls.length, 1);
+    assert.equal(welcome.calls[0].roomId, 'studio');
+    assert.equal(welcome.calls[0].peers[0].id, ada.user.id);
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('a full-size WebRTC offer is relayed without closing the socket', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+
+    adaSocket.send({ t: 'call:join', mode: 'video' });
+    boSocket.send({ t: 'call:join', mode: 'video' });
+    await adaSocket.waitFor((message) => message.t === 'call:state' && message.peers.length === 2);
+
+    // Real offers for audio plus video run well past 8 KB once escaped.
+    const sdp = 'a=fake-line-of-an-offer\r\n'.repeat(700);
+    adaSocket.send({ t: 'rtc:signal', to: bo.user.id, signal: { description: { type: 'offer', sdp } } });
+    const signal = await boSocket.waitFor((message) => message.t === 'rtc:signal', { label: 'large offer' });
+    assert.equal(signal.signal.description.sdp.length, sdp.length);
+    assert.equal(adaSocket.socket.readyState, 1, 'the sender is still connected');
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('static files cannot be read from outside the public folder', async () => {
+  await withServer(async ({ url, config }) => {
+    fs.mkdirSync(config.publicDir, { recursive: true });
+    fs.writeFileSync(path.join(config.publicDir, 'index.html'), '<!doctype html>');
+    const sibling = `${config.publicDir}-old`;
+    fs.mkdirSync(sibling, { recursive: true });
+    fs.writeFileSync(path.join(sibling, 'secret.txt'), 'do not serve');
+
+    const index = await fetch(`${url}/`);
+    assert.equal(index.status, 200);
+
+    const escaped = await fetch(`${url}/%2e%2e%2fpublic-old%2fsecret.txt`);
+    assert.equal(escaped.status, 403);
+    assert.doesNotMatch(await escaped.text(), /do not serve/);
+
+    const malformed = await fetch(`${url}/%E0%A4%A`);
+    assert.equal(malformed.status, 400);
+  });
+});
+
+test('with OWNER_NAME set, the first person to sign in is not the owner', async () => {
+  const server = await startTestServer({ ownerName: 'Bo' });
+  try {
+    const ada = await signIn(server.url, 'Ada');
+    assert.equal(ada.user.isOwner, false);
+    const bo = await signIn(server.url, 'Bo');
+    assert.equal(bo.user.isOwner, true);
+  } finally {
+    await server.app.close();
+  }
 });

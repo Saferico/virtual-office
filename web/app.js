@@ -69,7 +69,12 @@ const state = {
   tab: 'office',
   dmPeer: null,
   proximityRadius: 130,
+  // Every call in the office, by room. The server broadcasts each room's
+  // roster to everyone, so keeping only the latest one would show another
+  // room's people as tiles in your own call.
+  calls: new Map(),
   call: { roomId: null, mode: null, peers: [] },
+  unread: new Map(),
   remoteStreams: new Map(),
   tiles: new Map(),
   joinDismissedFor: null,
@@ -227,7 +232,7 @@ function handleMessage(message) {
       state.me = { x: message.x, y: message.y };
       break;
     case 'call:state':
-      state.call = { roomId: message.roomId, mode: message.mode, peers: message.peers ?? [] };
+      setCallState(message);
       media.handleCallState(message);
       renderCall();
       renderPeople();
@@ -254,7 +259,39 @@ function handleMessage(message) {
   }
 }
 
+function setCallState(message) {
+  if (!message?.roomId) return;
+  const peers = message.peers ?? [];
+  if (message.mode && peers.length > 0) {
+    state.calls.set(message.roomId, { roomId: message.roomId, mode: message.mode, peers });
+  } else {
+    state.calls.delete(message.roomId);
+  }
+  syncCurrentCall();
+}
+
+// `state.call` is the call that matters to this browser: the one it is on, or
+// else the one in the room its avatar is standing in.
+function syncCurrentCall() {
+  const roomId = media.state.roomId ?? currentRoomId();
+  state.call = (roomId && state.calls.get(roomId)) ?? { roomId: null, mode: null, peers: [] };
+}
+
+function allCallPeerIds() {
+  const ids = new Set();
+  for (const call of state.calls.values()) {
+    for (const peer of call.peers) ids.add(peer.id);
+  }
+  return ids;
+}
+
 function onWelcome(message) {
+  // A welcome after a reconnect means the server dropped this browser from any
+  // call when the old socket closed, so the local peer connections are stale.
+  if (media.state.roomId) {
+    media.leave({ notify: false });
+    showToast('The connection dropped, so you left the call. Join again when you are ready.');
+  }
   state.self = { ...state.self, ...message.self };
   state.officeName = message.officeName ?? state.officeName;
   els.officeName.textContent = state.officeName;
@@ -268,6 +305,9 @@ function onWelcome(message) {
   state.near = message.near ?? [];
   state.dmPeer = state.near[0] ?? null;
   state.channels = new Map(Object.entries(message.channels ?? {}));
+  state.calls = new Map();
+  for (const call of message.calls ?? []) setCallState(call);
+  syncCurrentCall();
   els.statusSelect.value = message.you.status ?? 'available';
   els.meDot.dataset.status = message.you.status ?? 'available';
   media.configure({
@@ -304,7 +344,34 @@ function onChatMessage(channelId, message) {
   list.push(message);
   if (list.length > 200) list.splice(0, list.length - 200);
   state.channels.set(channelId, list);
+  if (message.fromId !== state.self?.id && channelId !== activeChannelId()) {
+    state.unread.set(channelId, (state.unread.get(channelId) ?? 0) + 1);
+  }
   renderChat();
+}
+
+// Which tab a channel lives under, for the unread dots.
+function tabForChannel(channelId) {
+  if (channelId === OFFICE_CHANNEL) return 'office';
+  if (channelId.startsWith('room:')) return 'room';
+  if (channelId.startsWith('dm:')) return 'dm';
+  return null;
+}
+
+function renderUnread() {
+  const active = activeChannelId();
+  if (active) state.unread.delete(active);
+  const counts = { office: 0, room: 0, dm: 0 };
+  for (const [channelId, count] of state.unread) {
+    const tab = tabForChannel(channelId);
+    if (tab) counts[tab] += count;
+  }
+  for (const tab of els.tabs) {
+    const count = counts[tab.dataset.tab] ?? 0;
+    tab.classList.toggle('unread', count > 0);
+    if (count > 0) tab.dataset.unread = count > 99 ? '99+' : String(count);
+    else delete tab.dataset.unread;
+  }
 }
 
 /* Movement --------------------------------------------------------------- */
@@ -323,16 +390,21 @@ const KEY_MAP = {
 window.addEventListener('keydown', (event) => {
   const tag = event.target?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-  const direction = KEY_MAP[event.key.toLowerCase()];
+  if (event.ctrlKey || event.metaKey || event.altKey) return;
+  const direction = KEY_MAP[event.key?.toLowerCase()];
   if (!direction) return;
   event.preventDefault();
   state.keys.add(direction);
 });
 
 window.addEventListener('keyup', (event) => {
-  const direction = KEY_MAP[event.key.toLowerCase()];
+  const direction = KEY_MAP[event.key?.toLowerCase()];
   if (direction) state.keys.delete(direction);
 });
+
+// A key released while another window has focus never sends keyup, which left
+// the avatar walking on its own after an alt-tab.
+window.addEventListener('blur', () => state.keys.clear());
 
 els.canvas.addEventListener('pointerdown', (event) => {
   const world = renderer.screenToWorld(event.clientX, event.clientY);
@@ -403,6 +475,7 @@ function frame(now) {
     const roomId = currentRoomId();
     if (roomId !== state.roomId) {
       state.roomId = roomId;
+      syncCurrentCall();
       updateChatContext();
       maybeShowJoinBar();
       if (media.state.roomId && media.state.roomId !== roomId) {
@@ -438,7 +511,7 @@ function draw() {
     selfId: state.self?.id,
     near: state.near,
     target: state.target,
-    callPeers: new Set(state.call.peers.map((peer) => peer.id)),
+    callPeers: allCallPeerIds(),
     proximityRadius: state.proximityRadius,
     editor: editor.isOpen() ? editor.scene() : {},
   });
@@ -451,7 +524,8 @@ const STATUS_LABEL = { available: 'available', busy: 'busy', away: 'away' };
 function renderPeople() {
   const office = state.office;
   if (!office) return;
-  const callIds = new Set(state.call.peers.map((peer) => peer.id));
+  const callIds = allCallPeerIds();
+  const nearIds = new Set(state.near);
   const groups = new Map();
 
   for (const avatar of state.avatars.values()) {
@@ -491,6 +565,26 @@ function renderPeople() {
       }
 
       item.append(swatch, who, tag);
+      // Someone within earshot can be picked for the Nearby chat, which
+      // matters when more than one person is standing close.
+      if (nearIds.has(person.id)) {
+        item.classList.add('near');
+        item.tabIndex = 0;
+        item.title = `Chat with ${person.name}`;
+        const pick = () => {
+          state.dmPeer = person.id;
+          state.tab = 'dm';
+          renderChat();
+          els.chatInput.focus();
+        };
+        item.addEventListener('click', pick);
+        item.addEventListener('keydown', (event) => {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            pick();
+          }
+        });
+      }
       els.peopleList.append(item);
     }
   }
@@ -536,8 +630,10 @@ function updateChatContext() {
 
   for (const tab of els.tabs) {
     tab.classList.toggle('active', tab.dataset.tab === state.tab);
+    tab.setAttribute('aria-selected', String(tab.dataset.tab === state.tab));
   }
 
+  renderUnread();
   renderMessages(channelId);
 }
 
@@ -616,6 +712,7 @@ function handleMediaEvent(event) {
     case 'local':
     case 'joined':
     case 'roster':
+      syncCurrentCall();
       renderCall();
       break;
     case 'note':
@@ -626,6 +723,7 @@ function handleMediaEvent(event) {
       break;
     case 'left':
       state.remoteStreams.clear();
+      syncCurrentCall();
       renderCall();
       maybeShowJoinBar();
       break;
@@ -675,7 +773,7 @@ function renderCall() {
   els.callTitle.textContent = roomById(state.office, activeRoom)?.name ?? 'Call';
   els.callMode.textContent = media.state.mode === 'audio' ? 'audio only' : 'video';
 
-  const roster = state.call.peers.length > 0 ? state.call.peers : [];
+  const roster = state.calls.get(activeRoom)?.peers ?? [];
   const peers = roster.filter((peer) => peer.id !== state.self?.id);
   els.callTiles.classList.toggle('single', peers.length === 0);
 
@@ -707,6 +805,7 @@ function renderCall() {
     // Whether a tile shows video follows the roster the server sends (who has
     // their camera on in a video-mode room), not a guess from the track state.
     tile.el.classList.toggle('audio-only', peer.video === false);
+    tile.el.classList.toggle('muted', peer.audio === false);
   }
 
   els.callMute.textContent = media.state.micOn ? 'Mute' : 'Unmute';
@@ -787,7 +886,7 @@ function maybeShowJoinBar() {
   const others = [...state.avatars.values()].filter(
     (avatar) => avatar.id !== state.self.id && avatar.roomId === roomId,
   );
-  const callHere = state.call.roomId === roomId && state.call.peers.length > 0;
+  const callHere = (state.calls.get(roomId)?.peers.length ?? 0) > 0;
   if (others.length === 0 && !callHere) {
     els.joinBar.hidden = true;
     return;

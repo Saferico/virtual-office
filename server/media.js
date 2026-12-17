@@ -52,7 +52,11 @@ export function isInCall(state, roomId, userId) {
 export function callMembers(state, roomId) {
   const call = state.calls.get(roomId);
   if (!call) return [];
-  return [...call.entries()].map(([userId, meta]) => ({ userId, wantsVideo: meta.wantsVideo }));
+  return [...call.entries()].map(([userId, meta]) => ({
+    userId,
+    wantsVideo: meta.wantsVideo,
+    audioOn: meta.audioOn,
+  }));
 }
 
 export function roomMode(state, roomId) {

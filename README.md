@@ -143,7 +143,7 @@ scripts/screenshot.mjs  real-browser proof: two participants, video, chat
 ### Testing
 
 ```bash
-npm test     # node:test: collision, presence, chat rules, media roster, sockets
+npm test     # node:test: collision, presence, chat rules, media roster, accounts, floor plans, sockets
 npm run lint # eslint
 npm run check   # lint, tests and a build
 ```
