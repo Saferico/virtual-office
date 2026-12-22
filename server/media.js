@@ -56,6 +56,7 @@ export function callMembers(state, roomId) {
     userId,
     wantsVideo: meta.wantsVideo,
     audioOn: meta.audioOn,
+    screen: Boolean(meta.screen),
   }));
 }
 
@@ -73,10 +74,21 @@ export function shareACall(state, aId, bId) {
   return false;
 }
 
-export function setTrackFlags(state, roomId, userId, { video, audio }) {
+// Screen sharing rides on the video sender (the shared screen replaces the
+// camera track), so it needs no renegotiation and counts toward the same
+// video ceiling.
+export function setTrackFlags(state, roomId, userId, { video, audio, screen }) {
   const member = state.calls.get(roomId)?.get(userId);
   if (!member) return null;
   if (typeof video === 'boolean') member.wantsVideo = video;
   if (typeof audio === 'boolean') member.audioOn = audio;
+  if (typeof screen === 'boolean') member.screen = screen;
   return member;
+}
+
+// Who is sharing a screen in a room's call, if anyone.
+export function screenSharers(state, roomId) {
+  const call = state.calls.get(roomId);
+  if (!call) return [];
+  return [...call.entries()].filter(([, meta]) => meta.screen).map(([userId]) => userId);
 }

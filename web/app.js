@@ -7,9 +7,13 @@ import { createEditor } from './editor.js';
 import { normalizeLayout, roomAt, roomById } from '../shared/layout.js';
 import { buildWalls, resolveMove, AVATAR_RADIUS } from '../shared/collision.js';
 import { OFFICE_CHANNEL, dmChannelId, roomChannelId } from '../shared/channels.js';
+import { findPath } from '../shared/pathfind.js';
+import { spatialGain } from '../shared/spatial.js';
+import { REACTIONS, REACTION_MS } from '../shared/reactions.js';
 
 const WALK_SPEED = 230; // world pixels per second
 const MOVE_SEND_MS = 90;
+const SPATIAL_UPDATE_MS = 200;
 
 const els = {
   login: document.getElementById('login'),
@@ -34,6 +38,9 @@ const els = {
   callTiles: document.getElementById('call-tiles'),
   callMute: document.getElementById('call-mute'),
   callCamera: document.getElementById('call-camera'),
+  callScreen: document.getElementById('call-screen'),
+  spatialToggle: document.getElementById('spatial-toggle'),
+  reactions: document.getElementById('reactions'),
   callLeave: document.getElementById('call-leave'),
   callNote: document.getElementById('call-note'),
   tabs: [...document.querySelectorAll('.tab')],
@@ -63,7 +70,13 @@ const state = {
   avatars: new Map(),
   me: { x: 0, y: 0 },
   target: null,
+  // Waypoints from the route finder; the avatar walks them in order.
+  path: [],
+  stopWithin: 0,
   keys: new Set(),
+  reactions: new Map(),
+  spatial: localStorage.getItem('vo.spatial') !== 'off',
+  lastSpatial: 0,
   near: [],
   channels: new Map(),
   tab: 'office',
@@ -251,6 +264,11 @@ function handleMessage(message) {
     case 'rtc:signal':
       media.handleSignal({ from: message.from, signal: message.signal });
       break;
+    case 'react':
+      if (message.id && REACTIONS.includes(message.emoji)) {
+        state.reactions.set(message.id, { emoji: message.emoji, at: performance.now() });
+      }
+      break;
     case 'error':
       showToast(message.message);
       break;
@@ -344,7 +362,7 @@ function onChatMessage(channelId, message) {
   list.push(message);
   if (list.length > 200) list.splice(0, list.length - 200);
   state.channels.set(channelId, list);
-  if (message.fromId !== state.self?.id && channelId !== activeChannelId()) {
+  if (message.fromId !== state.self?.id && (channelId !== activeChannelId() || document.hidden)) {
     state.unread.set(channelId, (state.unread.get(channelId) ?? 0) + 1);
   }
   renderChat();
@@ -360,7 +378,7 @@ function tabForChannel(channelId) {
 
 function renderUnread() {
   const active = activeChannelId();
-  if (active) state.unread.delete(active);
+  if (active && !document.hidden) state.unread.delete(active);
   const counts = { office: 0, room: 0, dm: 0 };
   for (const [channelId, count] of state.unread) {
     const tab = tabForChannel(channelId);
@@ -372,7 +390,15 @@ function renderUnread() {
     if (count > 0) tab.dataset.unread = count > 99 ? '99+' : String(count);
     else delete tab.dataset.unread;
   }
+  // The tab title carries the total, so a message is noticed from another tab.
+  const total = counts.office + counts.room + counts.dm;
+  const base = state.officeName || 'Virtual Office';
+  document.title = total > 0 ? `(${total > 99 ? '99+' : total}) ${base}` : base;
 }
+
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) renderUnread();
+});
 
 /* Movement --------------------------------------------------------------- */
 
@@ -391,6 +417,14 @@ window.addEventListener('keydown', (event) => {
   const tag = event.target?.tagName;
   if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
   if (event.ctrlKey || event.metaKey || event.altKey) return;
+  if (/^[1-8]$/.test(event.key ?? '') && !event.repeat && state.self) {
+    sendReaction(REACTIONS[Number(event.key) - 1]);
+    return;
+  }
+  if (event.key === 'Escape') {
+    stopWalking();
+    return;
+  }
   const direction = KEY_MAP[event.key?.toLowerCase()];
   if (!direction) return;
   event.preventDefault();
@@ -413,8 +447,45 @@ els.canvas.addEventListener('pointerdown', (event) => {
     editor.handleDown(world);
     return;
   }
-  state.target = world;
+  walkTo(world);
 });
+
+function stopWalking() {
+  state.target = null;
+  state.path = [];
+  state.stopWithin = 0;
+}
+
+// Walk to a point by a route around the walls. `stopWithin` stops short of
+// the goal, which is how walking up to a person ends next to them.
+function walkTo(point, { stopWithin = 0 } = {}) {
+  if (!state.office) return;
+  const route = findPath(state.office, state.walls, state.me, point);
+  if (!route || route.length === 0) {
+    stopWalking();
+    showToast('There is no way to walk there.');
+    return;
+  }
+  state.path = route;
+  state.target = route[route.length - 1];
+  state.stopWithin = stopWithin;
+}
+
+function sendReaction(emoji) {
+  if (!emoji) return;
+  socket.send({ t: 'react', emoji });
+}
+
+for (const [index, emoji] of REACTIONS.entries()) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'reaction';
+  button.textContent = emoji;
+  button.title = `React with ${emoji} (key ${index + 1})`;
+  button.setAttribute('aria-label', `React with ${emoji}`);
+  button.addEventListener('click', () => sendReaction(emoji));
+  els.reactions.append(button);
+}
 
 els.canvas.addEventListener('pointermove', (event) => {
   if (!editor.isOpen()) return;
@@ -429,7 +500,7 @@ els.canvas.addEventListener('pointerup', (event) => {
 function moveTo(x, y) {
   const resolved = resolveMove(state.office, state.walls, state.me, { x, y }, AVATAR_RADIUS);
   if (Math.abs(resolved.x - state.me.x) < 0.01 && Math.abs(resolved.y - state.me.y) < 0.01) {
-    state.target = null;
+    stopWalking();
     return;
   }
   state.me = resolved;
@@ -446,22 +517,51 @@ function step(delta) {
   if (state.keys.has('down')) dy += 1;
 
   if (dx !== 0 || dy !== 0) {
-    state.target = null;
+    stopWalking();
     const length = Math.hypot(dx, dy) || 1;
     moveTo(state.me.x + (dx / length) * WALK_SPEED * delta, state.me.y + (dy / length) * WALK_SPEED * delta);
     return;
   }
 
-  if (state.target) {
-    const dx2 = state.target.x - state.me.x;
-    const dy2 = state.target.y - state.me.y;
-    const distance = Math.hypot(dx2, dy2);
-    if (distance < 3) {
-      state.target = null;
+  if (state.target && state.stopWithin > 0) {
+    if (Math.hypot(state.target.x - state.me.x, state.target.y - state.me.y) <= state.stopWithin) {
+      stopWalking();
       return;
     }
-    const stepLength = Math.min(WALK_SPEED * delta, distance);
+  }
+
+  // Walk the route one waypoint at a time, spending the whole frame's
+  // distance even when it passes a waypoint, so corners do not slow you down.
+  let budget = WALK_SPEED * delta;
+  while (budget > 0 && state.path.length > 0) {
+    const waypoint = state.path[0];
+    const dx2 = waypoint.x - state.me.x;
+    const dy2 = waypoint.y - state.me.y;
+    const distance = Math.hypot(dx2, dy2);
+    if (distance < 1) {
+      state.path.shift();
+      continue;
+    }
+    const stepLength = Math.min(budget, distance);
+    const before = state.me;
     moveTo(state.me.x + (dx2 / distance) * stepLength, state.me.y + (dy2 / distance) * stepLength);
+    if (state.me === before) return; // a wall stopped us and cleared the route
+    budget -= stepLength;
+    if (stepLength >= distance - 1e-6) state.path.shift();
+  }
+  if (state.path.length === 0 && state.target) state.target = null;
+}
+
+// Quieter with distance, inside your own room's call only.
+function updateSpatialAudio(now) {
+  if (now - state.lastSpatial < SPATIAL_UPDATE_MS) return;
+  state.lastSpatial = now;
+  if (!media.state.roomId) return;
+  for (const [id, tile] of state.tiles) {
+    if (id === 'self') continue;
+    const avatar = state.avatars.get(id);
+    const gain = state.spatial && avatar ? spatialGain(Math.hypot(avatar.x - state.me.x, avatar.y - state.me.y)) : 1;
+    if (Math.abs(tile.video.volume - gain) > 0.01) tile.video.volume = gain;
   }
 }
 
@@ -472,6 +572,7 @@ function frame(now) {
   if (state.office) {
     step(delta);
     flushMove(now);
+    updateSpatialAudio(now);
     const roomId = currentRoomId();
     if (roomId !== state.roomId) {
       state.roomId = roomId;
@@ -511,10 +612,23 @@ function draw() {
     selfId: state.self?.id,
     near: state.near,
     target: state.target,
+    path: state.path,
+    reactions: activeReactions(),
     callPeers: allCallPeerIds(),
     proximityRadius: state.proximityRadius,
     editor: editor.isOpen() ? editor.scene() : {},
   });
+}
+
+function activeReactions() {
+  const now = performance.now();
+  const result = new Map();
+  for (const [id, reaction] of state.reactions) {
+    const age = now - reaction.at;
+    if (age > REACTION_MS) state.reactions.delete(id);
+    else result.set(id, { emoji: reaction.emoji, progress: age / REACTION_MS });
+  }
+  return result;
 }
 
 /* People ----------------------------------------------------------------- */
@@ -567,11 +681,19 @@ function renderPeople() {
       item.append(swatch, who, tag);
       // Someone within earshot can be picked for the Nearby chat, which
       // matters when more than one person is standing close.
-      if (nearIds.has(person.id)) {
-        item.classList.add('near');
+      // Anyone further away can be walked to, around the walls, so finding a
+      // colleague is one click.
+      if (person.id !== state.self?.id) {
+        const near = nearIds.has(person.id);
+        item.classList.add(near ? 'near' : 'far');
         item.tabIndex = 0;
-        item.title = `Chat with ${person.name}`;
+        item.title = near ? `Chat with ${person.name}` : `Walk to ${person.name}`;
         const pick = () => {
+          if (!near) {
+            const target = state.avatars.get(person.id);
+            if (target) walkTo({ x: target.x, y: target.y }, { stopWithin: Math.min(70, state.proximityRadius * 0.6) });
+            return;
+          }
           state.dmPeer = person.id;
           state.tab = 'dm';
           renderChat();
@@ -755,6 +877,12 @@ function tileFor(id, name, color) {
 
   el.append(video, fallback, label);
   els.callTiles.append(el);
+  // Double-click a tile to see a shared screen or a face full screen.
+  el.addEventListener('dblclick', () => {
+    if (document.fullscreenElement) document.exitFullscreen?.().catch(() => {});
+    else el.requestFullscreen?.().catch(() => {});
+  });
+  el.title = 'Double-click for full screen';
 
   tile = { el, video, fallback, label };
   state.tiles.set(id, tile);
@@ -790,8 +918,10 @@ function renderCall() {
   if (localStream && selfTile.video.srcObject !== localStream) {
     selfTile.video.srcObject = localStream;
   }
-  const cameraOn = Boolean(media.state.cameraOn) && Boolean(localStream?.getVideoTracks().length);
-  selfTile.el.classList.toggle('audio-only', !cameraOn);
+  const sendingVideo = Boolean(media.state.cameraOn || media.state.screenOn) && Boolean(localStream?.getVideoTracks().length);
+  selfTile.el.classList.toggle('audio-only', !sendingVideo);
+  selfTile.el.classList.toggle('screen', Boolean(media.state.screenOn));
+  selfTile.el.classList.toggle('muted', !media.state.micOn);
   selfTile.video.play?.().catch(() => {});
   els.callTiles.prepend(selfTile.el);
 
@@ -806,11 +936,19 @@ function renderCall() {
     // their camera on in a video-mode room), not a guess from the track state.
     tile.el.classList.toggle('audio-only', peer.video === false);
     tile.el.classList.toggle('muted', peer.audio === false);
+    tile.el.classList.toggle('screen', peer.screen === true);
+  }
+  // A shared screen goes first and full width, like a presenter's stage.
+  for (const peer of peers) {
+    if (peer.screen) els.callTiles.prepend(state.tiles.get(peer.id).el);
   }
 
   els.callMute.textContent = media.state.micOn ? 'Mute' : 'Unmute';
   els.callCamera.textContent = media.state.cameraOn ? 'Camera off' : 'Camera on';
   els.callCamera.disabled = media.state.mode === 'audio';
+  els.callScreen.textContent = media.state.screenOn ? 'Stop sharing' : 'Share screen';
+  els.callScreen.disabled = media.state.mode === 'audio' || !media.canShareScreen();
+  els.spatialToggle.checked = state.spatial;
   els.callNote.textContent =
     media.state.mode === 'audio'
       ? 'More than eight people here, so the call is audio only.'
@@ -865,6 +1003,12 @@ els.joinDismiss.addEventListener('click', () => {
 
 els.callMute.addEventListener('click', () => media.setMic(!media.state.micOn));
 els.callCamera.addEventListener('click', () => media.setCamera(!media.state.cameraOn));
+els.callScreen.addEventListener('click', () => media.setScreen(!media.state.screenOn));
+els.spatialToggle.addEventListener('change', () => {
+  state.spatial = els.spatialToggle.checked;
+  localStorage.setItem('vo.spatial', state.spatial ? 'on' : 'off');
+  state.lastSpatial = 0;
+});
 els.callLeave.addEventListener('click', () => {
   media.leave();
   renderCall();

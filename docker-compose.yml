@@ -19,6 +19,7 @@ services:
       TURN_USERNAME: ${TURN_USERNAME:-office}
       TURN_PASSWORD: ${TURN_PASSWORD:-change-this-turn-password}
       STUN_URL: ${STUN_URL:-}
+      CHAT_HISTORY: ${CHAT_HISTORY:-on}
     volumes:
       - ./data:/app/data
     depends_on:

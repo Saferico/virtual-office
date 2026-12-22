@@ -236,6 +236,42 @@ export function createRenderer(canvas) {
     }
   }
 
+  // The route ahead, so a click on a far room shows the way the avatar will go.
+  function drawPath(from, path) {
+    if (!from || !path || path.length < 2) return;
+    ctx.save();
+    ctx.setLineDash([3, 6]);
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.moveTo(px(from.x), py(from.y));
+    for (const point of path) ctx.lineTo(px(point.x), py(point.y));
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // An emoji that floats up and fades over the avatar that sent it.
+  function drawReaction(avatar, reaction) {
+    if (!reaction) return;
+    const radius = Math.max(9, s(AVATAR_RADIUS));
+    const rise = reaction.progress * 14;
+    const fadeIn = Math.min(1, reaction.progress / 0.08);
+    const fadeOut = reaction.progress > 0.8 ? (1 - reaction.progress) / 0.2 : 1;
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, Math.min(fadeIn, fadeOut));
+    const x = px(avatar.x);
+    const y = py(avatar.y) - radius - 16 - rise;
+    ctx.fillStyle = 'rgba(8, 12, 21, 0.82)';
+    ctx.beginPath();
+    ctx.arc(x, y, 15, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = '18px "Apple Color Emoji", "Segoe UI Emoji", "Noto Color Emoji", sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(reaction.emoji, x, y + 1);
+    ctx.restore();
+  }
+
   function drawTarget(target) {
     if (!target) return;
     const x = px(target.x);
@@ -281,7 +317,7 @@ export function createRenderer(canvas) {
   }
 
   function draw(scene) {
-    const { office, avatars, selfId, near, target, callPeers, proximityRadius, editor } = scene;
+    const { office, avatars, selfId, near, target, path, reactions, callPeers, proximityRadius, editor } = scene;
     resizeIfNeeded();
     fit(office);
     drawFloor(office);
@@ -291,12 +327,14 @@ export function createRenderer(canvas) {
     drawWalls(office);
     drawRoomLabels(office);
     drawNearLinks(avatars, near, selfId);
+    drawPath(avatars.get(selfId), path);
     drawTarget(target);
 
     const list = [...avatars.values()].sort((a, b) => (a.id === selfId ? 1 : b.id === selfId ? -1 : a.y - b.y));
     for (const avatar of list) {
       drawAvatar(avatar, { selfId, callRoomPeers: callPeers, proximityRadius });
     }
+    for (const avatar of list) drawReaction(avatar, reactions?.get(avatar.id));
   }
 
   let lastWidth = 0;

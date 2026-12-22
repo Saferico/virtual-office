@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { connectSocket, signIn, startTestServer } from './helpers.js';
+import { connectSocket, signIn, sleep, startTestServer } from './helpers.js';
 
 async function withServer(fn) {
   const server = await startTestServer();
@@ -380,4 +380,120 @@ test('with OWNER_NAME set, the first person to sign in is not the owner', async 
   } finally {
     await server.app.close();
   }
+});
+
+test('sign-ins and chat survive a restart', async () => {
+  const first = await startTestServer({ persistChat: true });
+  const ada = await signIn(first.url, 'Ada');
+  const socket = connectSocket(first.port, ada.token);
+  await socket.ready;
+  await socket.waitFor((message) => message.t === 'welcome');
+  socket.send({ t: 'chat', channel: { kind: 'office' }, body: 'still here after a deploy' });
+  await socket.waitFor((message) => message.t === 'chat', { label: 'own message echoed' });
+  socket.close();
+  await first.app.close();
+
+  const second = await startTestServer({ persistChat: true, dataDir: first.config.dataDir });
+  try {
+    const session = await fetch(`${second.url}/api/session`, { headers: { authorization: `Bearer ${ada.token}` } });
+    assert.equal(session.status, 200, 'the old token still works');
+    const again = connectSocket(second.port, ada.token);
+    await again.ready;
+    const welcome = await again.waitFor((message) => message.t === 'welcome');
+    assert.equal(welcome.channels.office.at(-1).body, 'still here after a deploy');
+    again.close();
+  } finally {
+    await second.app.close();
+  }
+});
+
+test('reactions reach everyone and unknown ones are dropped', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+
+    adaSocket.send({ t: 'react', emoji: '<b>spam</b>' });
+    adaSocket.send({ t: 'react', emoji: '👋' });
+    const reaction = await boSocket.waitFor((message) => message.t === 'react', { label: 'reaction' });
+    assert.equal(reaction.id, ada.user.id);
+    assert.equal(reaction.emoji, '👋');
+    assert.equal(boSocket.messages.filter((message) => message.t === 'react').length, 1);
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('a chat flood is slowed down', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const socket = connectSocket(port, ada.token);
+    await socket.ready;
+    await socket.waitFor((message) => message.t === 'welcome');
+    for (let i = 0; i < 15; i += 1) socket.send({ t: 'chat', channel: { kind: 'office' }, body: `message ${i}` });
+    const refused = await socket.waitFor((message) => message.t === 'error' && /too fast/.test(message.message), {
+      label: 'rate limit',
+    });
+    assert.ok(refused);
+    const delivered = socket.messages.filter((message) => message.t === 'chat').length;
+    assert.ok(delivered < 15 && delivered >= 8);
+    socket.close();
+  });
+});
+
+test('screen sharing shows in the roster', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const socket = connectSocket(port, ada.token);
+    await socket.ready;
+    await socket.waitFor((message) => message.t === 'welcome');
+    socket.send({ t: 'call:join', mode: 'video' });
+    await socket.waitFor((message) => message.t === 'call:joined');
+    socket.send({ t: 'call:tracks', audio: true, video: true, screen: true });
+    const sharing = await socket.waitFor((message) => message.t === 'call:state' && message.peers[0]?.screen === true, {
+      label: 'screen in roster',
+    });
+    assert.equal(sharing.peers[0].video, true);
+    socket.close();
+  });
+});
+
+test('someone who reconnects comes back where they were standing', async () => {
+  await withServer(async ({ port, url, app }) => {
+    const ada = await signIn(url, 'Ada');
+    const socket = connectSocket(port, ada.token);
+    await socket.ready;
+    const welcome = await socket.waitFor((message) => message.t === 'welcome');
+    socket.send({ t: 'move', x: welcome.you.x + 60, y: welcome.you.y + 30 });
+    socket.send({ t: 'status', status: 'busy' });
+    await socket.waitFor((message) => message.t === 'avatars' && message.avatars[0]?.status === 'busy');
+    const moved = app.realtime.state.users.get(ada.user.id);
+    const spot = { x: moved.x, y: moved.y };
+    socket.close();
+    await socket.closed;
+    for (let i = 0; i < 50 && app.realtime.state.users.has(ada.user.id); i += 1) await sleep(10);
+
+    const again = connectSocket(port, ada.token);
+    await again.ready;
+    const back = await again.waitFor((message) => message.t === 'welcome');
+    assert.equal(back.you.x, spot.x);
+    assert.equal(back.you.y, spot.y);
+    assert.equal(back.you.status, 'busy');
+    again.close();
+  });
+});
+
+test('responses carry security headers', async () => {
+  await withServer(async ({ url }) => {
+    const response = await fetch(`${url}/api/office`);
+    assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+    assert.match(response.headers.get('content-security-policy') ?? '', /default-src 'self'/);
+    assert.equal(response.headers.get('x-frame-options'), 'DENY');
+  });
 });

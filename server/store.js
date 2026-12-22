@@ -1,11 +1,13 @@
-// Tiny JSON-file persistence: accounts (scrypt password hashes) and the saved
-// floor plan. No database, no migrations, nothing to run alongside the app.
+// Tiny JSON-file persistence: accounts (scrypt password hashes), the saved
+// floor plan, sign-in sessions (as hashes, never raw tokens) and chat history.
+// No database, no migrations, nothing to run alongside the app.
 
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { normalizeLayout, validateLayout } from '../shared/layout.js';
+import { createLimiter } from './ratelimit.js';
 
 // The async scrypt runs on libuv's thread pool. The sync version blocked the
 // event loop for every sign-in, which froze movement and chat for everyone
@@ -67,10 +69,20 @@ function cleanName(name) {
   return trimmed;
 }
 
-export function createStore({ dataDir, defaultLayoutPath, ownerName = '' }) {
+// Five wrong passwords for one account, then one more try every 12 seconds.
+// Keyed by account name, not address: behind a reverse proxy every request
+// comes from the same address, and one guesser must not lock out the office.
+const SIGN_IN_FAILURES = { capacity: 5, refillPerSecond: 1 / 12 };
+
+const MAX_SAVED_SESSIONS = 5000;
+
+export function createStore({ dataDir, defaultLayoutPath, ownerName = '', now = () => Date.now() }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const usersFile = path.join(dataDir, 'users.json');
   const layoutFile = path.join(dataDir, 'office.json');
+  const sessionsFile = path.join(dataDir, 'sessions.json');
+  const chatFile = path.join(dataDir, 'chat.json');
+  const failures = createLimiter({ ...SIGN_IN_FAILURES, now });
 
   const usersState = readJson(usersFile, { users: [], ownerId: null });
   const users = new Map((Array.isArray(usersState?.users) ? usersState.users : []).map((user) => [user.id, user]));
@@ -115,8 +127,16 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '' }) {
 
     let user = findByName(name);
     if (user) {
-      if (user.hash && !(await verifyPassword(password, user.hash))) {
-        throw new AuthError(`That name is taken and the password does not match`, 401);
+      if (user.hash) {
+        const key = user.id;
+        if (!failures.allowed(key)) {
+          throw new AuthError('Too many wrong passwords for that name. Wait a minute and try again.', 429);
+        }
+        if (!(await verifyPassword(password, user.hash))) {
+          failures.take(key);
+          throw new AuthError(`That name is taken and the password does not match`, 401);
+        }
+        failures.reset(key);
       }
       if (!user.hash && password) {
         const hash = await hashPassword(password);
@@ -169,8 +189,48 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '' }) {
     return layout;
   }
 
+  // Sessions are stored as SHA-256 hashes of the token, so a copy of the data
+  // folder does not hand out working sign-ins.
+  function loadSessions() {
+    const saved = readJson(sessionsFile, []);
+    if (!Array.isArray(saved)) return [];
+    return saved.filter(
+      (entry) =>
+        entry &&
+        typeof entry.hash === 'string' &&
+        typeof entry.userId === 'string' &&
+        Number.isFinite(entry.createdAt) &&
+        users.has(entry.userId),
+    );
+  }
+
+  function saveSessions(entries) {
+    writeJsonAtomic(sessionsFile, entries.slice(-MAX_SAVED_SESSIONS));
+  }
+
+  function loadChat() {
+    const saved = readJson(chatFile, {});
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) return {};
+    const result = {};
+    for (const [channelId, list] of Object.entries(saved)) {
+      if (typeof channelId !== 'string' || !Array.isArray(list)) continue;
+      result[channelId] = list.filter(
+        (message) => message && typeof message.body === 'string' && typeof message.fromId === 'string',
+      );
+    }
+    return result;
+  }
+
+  function saveChat(byChannel) {
+    writeJsonAtomic(chatFile, byChannel);
+  }
+
   return {
     signIn,
+    loadSessions,
+    saveSessions,
+    loadChat,
+    saveChat,
     getLayout,
     saveLayout,
     resetLayout,

@@ -4,6 +4,8 @@
 import { WebSocketServer } from 'ws';
 import * as presence from './presence.js';
 import * as media from './media.js';
+import { createLimiter } from './ratelimit.js';
+import { isReaction } from '../shared/reactions.js';
 import {
   OFFICE_CHANNEL,
   appendMessage,
@@ -22,11 +24,27 @@ import {
 // 1009 when a frame exceeds maxPayload). Chat bodies keep their own limit.
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_BODY_LENGTH = 2000;
+// Someone who drops and comes back within this window reappears where they
+// were standing instead of at the front door.
+const REJOIN_WINDOW_MS = 15 * 60 * 1000;
+const CHAT_SAVE_DELAY_MS = 1000;
 
 export function createRealtime({ store, config, authenticate, officeName, logger = console }) {
   const state = presence.createPresence(store.getLayout(), { proximityRadius: config.proximityRadius });
   const calls = media.createMediaState();
   const history = createHistory(config.historyLimit);
+  if (config.persistChat && store.loadChat) {
+    for (const [channelId, list] of Object.entries(store.loadChat())) {
+      history.byChannel.set(channelId, list.slice(-history.limit));
+    }
+  }
+  // Eight messages in a burst, then one a second: enough for a fast typist,
+  // not enough to flood a room.
+  const chatLimiter = createLimiter({ capacity: 8, refillPerSecond: 1 });
+  const reactionLimiter = createLimiter({ capacity: 4, refillPerSecond: 1 });
+  const lastPositions = new Map();
+  let chatSaveTimer = null;
+  let ticks = 0;
   const socketsByUser = new Map();
   const nearByUser = new Map();
   const moved = new Set();
@@ -36,6 +54,23 @@ export function createRealtime({ store, config, authenticate, officeName, logger
 
   function send(ws, payload) {
     if (ws.readyState === 1) ws.send(JSON.stringify(payload));
+  }
+
+  function flushChat() {
+    clearTimeout(chatSaveTimer);
+    chatSaveTimer = null;
+    if (!config.persistChat || !store.saveChat) return;
+    try {
+      store.saveChat(Object.fromEntries(history.byChannel));
+    } catch (error) {
+      logger.warn?.('could not save chat history', error?.message);
+    }
+  }
+
+  function scheduleChatSave() {
+    if (!config.persistChat || !store.saveChat || chatSaveTimer) return;
+    chatSaveTimer = setTimeout(flushChat, CHAT_SAVE_DELAY_MS);
+    chatSaveTimer.unref?.();
   }
 
   function socketsFor(userId) {
@@ -67,13 +102,14 @@ export function createRealtime({ store, config, authenticate, officeName, logger
   function callState(roomId) {
     const mode = media.roomMode(calls, roomId);
     if (!mode) return { t: 'call:state', roomId, mode: null, peers: [] };
-    const peers = media.callMembers(calls, roomId).map(({ userId, wantsVideo, audioOn }) => {
+    const peers = media.callMembers(calls, roomId).map(({ userId, wantsVideo, audioOn, screen }) => {
       const user = presence.getUser(state, userId);
       return {
         id: userId,
         name: user?.name ?? 'Someone',
         color: user?.color ?? '#4f7cff',
         video: Boolean(wantsVideo) && mode === 'video',
+        screen: Boolean(screen) && mode === 'video',
         // Follows the person's mute button, not their presence status.
         audio: audioOn !== false,
       };
@@ -169,6 +205,11 @@ export function createRealtime({ store, config, authenticate, officeName, logger
       return;
     }
 
+    if (!chatLimiter.take(user.id)) {
+      send(ws, { t: 'error', message: 'You are sending messages too fast. Wait a moment.' });
+      return;
+    }
+
     const near = nearByUser.get(user.id) ?? [];
     const channel = resolveChannel(message.channel, {
       selfId: user.id,
@@ -190,7 +231,15 @@ export function createRealtime({ store, config, authenticate, officeName, logger
       ts: new Date().toISOString(),
     };
     appendMessage(history, channel.id, entry);
+    scheduleChatSave();
     sendToUsers(channelRecipients(channel, state), { t: 'chat', channelId: channel.id, message: entry });
+  }
+
+  // A short-lived emoji over the avatar, seen by everyone in the office.
+  function handleReaction(user, ws, message) {
+    if (!isReaction(message.emoji)) return;
+    if (!reactionLimiter.take(user.id)) return;
+    broadcastAll({ t: 'react', id: user.id, emoji: message.emoji });
   }
 
   function handleCallJoin(user, ws, message) {
@@ -225,6 +274,7 @@ export function createRealtime({ store, config, authenticate, officeName, logger
     media.setTrackFlags(calls, user.roomId, user.id, {
       video: typeof message.video === 'boolean' ? message.video : undefined,
       audio: typeof message.audio === 'boolean' ? message.audio : undefined,
+      screen: typeof message.screen === 'boolean' ? message.screen : undefined,
     });
     broadcastCallState(user.roomId);
   }
@@ -254,7 +304,17 @@ export function createRealtime({ store, config, authenticate, officeName, logger
       ws.isAlive = true;
     });
 
-    presence.addUser(state, { id: user.id, name: user.name, color: user.color });
+    const last = lastPositions.get(user.id);
+    const rejoin = last && Date.now() - last.at < REJOIN_WINDOW_MS ? last : null;
+    presence.addUser(state, {
+      id: user.id,
+      name: user.name,
+      color: user.color,
+      x: rejoin?.x,
+      y: rejoin?.y,
+      status: rejoin?.status,
+    });
+    lastPositions.delete(user.id);
     if (!socketsByUser.has(user.id)) socketsByUser.set(user.id, new Set());
     socketsByUser.get(user.id).add(ws);
     nearByUser.set(user.id, presence.nearbyIds(state, user.id));
@@ -320,6 +380,9 @@ export function createRealtime({ store, config, authenticate, officeName, logger
         case 'rtc:signal':
           handleSignal(avatar, ws, message);
           break;
+        case 'react':
+          handleReaction(avatar, ws, message);
+          break;
         case 'ping':
           send(ws, { t: 'pong' });
           break;
@@ -335,6 +398,8 @@ export function createRealtime({ store, config, authenticate, officeName, logger
         if (set.size === 0) socketsByUser.delete(user.id);
       }
       if (!socketsByUser.has(user.id)) {
+        const gone = presence.getUser(state, user.id);
+        if (gone) lastPositions.set(user.id, { x: gone.x, y: gone.y, status: gone.status, at: Date.now() });
         const callRooms = media.leaveEveryCall(calls, user.id);
         presence.removeUser(state, user.id);
         nearByUser.delete(user.id);
@@ -357,6 +422,13 @@ export function createRealtime({ store, config, authenticate, officeName, logger
     if (ticker) return;
     ticker = setInterval(() => {
       refreshProximity();
+      ticks += 1;
+      if (ticks % 1000 === 0) {
+        chatLimiter.prune();
+        reactionLimiter.prune();
+        const cutoff = Date.now() - REJOIN_WINDOW_MS;
+        for (const [userId, entry] of lastPositions) if (entry.at < cutoff) lastPositions.delete(userId);
+      }
       if (moved.size > 0) {
         const items = [];
         for (const userId of moved) {
@@ -383,6 +455,7 @@ export function createRealtime({ store, config, authenticate, officeName, logger
   }
 
   function stop() {
+    if (chatSaveTimer) flushChat();
     clearInterval(ticker);
     clearInterval(heartbeat);
     ticker = null;
@@ -413,5 +486,5 @@ export function createRealtime({ store, config, authenticate, officeName, logger
     };
   }
 
-  return { attach, start, stop, applyLayout, stats, state, history, calls };
+  return { attach, start, stop, applyLayout, stats, state, history, calls, flushChat };
 }

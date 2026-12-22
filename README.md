@@ -13,19 +13,34 @@ Self-hosted, one command, no paid services anywhere in the stack.
 
 - **A floor plan you draw.** Rooms, desks and common areas, laid out by the owner
   in the browser and saved on the server. New rooms take a drag.
-- **Avatars that move.** WASD or arrow keys, or click the floor to walk there.
-  Walls and doorways are real: the server checks every step, so nobody walks
-  through a wall.
+- **Avatars that move.** WASD or arrow keys, or click anywhere to walk there.
+  A click on another room finds the way through the doorways, and the route is
+  drawn on the floor. Walls and doorways are real: the server checks every
+  step, so nobody walks through a wall.
+- **Find anyone in one click.** Click a name in the people list and you walk
+  over to them; once you are close, the same click opens a direct chat.
 - **Presence.** Who is online, which room they are in, and a status each person
   sets: available, busy or away.
 - **Proximity chat.** Walk up to someone and a direct chat opens. Walk away and it
   closes, with the history kept. Plus a channel per room and one for the whole
-  office.
+  office, unread counts on each tab and in the browser tab's title.
+- **Chat that survives a restart.** History is saved to `DATA_DIR`, and so are
+  sign-ins, so a deploy does not log the office out or wipe the conversation.
+- **Reactions.** 👋 👍 ❤️ 😂 🎉 👏 ☕ ❓ float over your avatar for everyone to see.
+  Keys 1 to 8, or the bar at the top of the floor.
 - **Voice and video in rooms.** Join the call in the room you are standing in.
   Mute, camera off and leaving really stop the streams (they stop the tracks, not
   just the tile).
+- **Screen sharing.** Share a screen or a window into the room call. It takes the
+  full width of the call panel; double-click any tile for full screen.
+- **Spatial audio.** Inside a room call, people across the room sound quieter
+  than the person next to you, the way a real room works. One switch turns it
+  off.
 - **Works without a camera.** Deny the permission and you are still an avatar in
   the room with text chat. The app never blocks on media.
+- **Safe defaults.** Passwords are scrypt hashes, sessions are stored only as
+  hashes, wrong passwords lock that one name for a short while, chat floods are
+  slowed down, and every response carries a strict Content Security Policy.
 - **One command.** `docker compose up --build`, and a documented path for a
   single small VPS.
 
@@ -95,6 +110,7 @@ Everything is an environment variable, read at start up.
 | `TURN_USERNAME` | `office` | TURN username; must match the coturn service. |
 | `TURN_PASSWORD` | `change-this-turn-password` | TURN password. **Change it before deploying.** |
 | `STUN_URL` | empty | Optional extra STUN server. |
+| `CHAT_HISTORY` | `on` | `off` keeps chat in memory only, so a restart clears it. |
 
 Accounts are a name and an optional password. No email, no OAuth, no invites: a
 team can try it in a minute. Passwords are stored as scrypt hashes in
@@ -126,8 +142,13 @@ browser ──HTTP──▶ Node server ──▶ data/users.json, data/office.j
 - **Calls.** `server/media.js` keeps the roster and the video ceiling;
   `web/media.js` builds the mesh. Transceivers are created up front, so mute,
   camera off and an audio-only room never need a renegotiation.
-- **State on disk** is two JSON files: accounts and the floor plan. Restarting
-  the server keeps the office; nothing else is stored.
+- **State on disk** is four JSON files: accounts, the floor plan, sessions
+  (stored as SHA-256 hashes of the tokens) and chat history (the last 200
+  messages per channel, direct messages included; set `CHAT_HISTORY=off` to
+  keep chat in memory). Restarting the server keeps all of it.
+- **Route finding.** `shared/pathfind.js` runs A* over a 20 px grid of the floor
+  plan, then straightens the route. Every leg is checked against the same walls
+  the server enforces, and a test walks two hundred random routes to prove it.
 
 Files worth knowing:
 
@@ -165,18 +186,13 @@ presence messages and signalling, because media goes peer to peer.
 
 ## Roadmap
 
-Voice and video are in v1. Next, in rough order:
+Voice, video, screen sharing, spatial audio and saved chat history are in.
+Next, in rough order:
 
-- **Screen sharing** in a room call, as one more track on the existing peer
-  connections (`web/media.js` already replaces tracks per sender).
-- **Spatial audio.** Volume falls off with distance inside a room. The server
-  already broadcasts positions and proximity pairs; the client would map distance
-  to a gain node.
 - **An SFU for large rooms.** Above roughly eight people a mesh stops making
   sense. `server/media.js` is where the mode decision lives, so an SFU becomes a
   second mode next to `video` and `audio`.
 - **A persistent floor plan editor with desks**, not just rooms.
-- **Rooms that remember conversations** (chat history on disk).
 - **Multiple office instances behind one presence store**, so the server stops
   being a single process.
 
@@ -188,8 +204,8 @@ Where voice and video plug in, precisely:
 4. `web/app.js` (`renderCall`, `maybeShowJoinBar`) owns the tiles and the join
    prompt.
 
-Adding screen share means a new track on step 3; adding an SFU replaces step 3
-and adds a mode in step 1.
+Screen sharing lives in step 3 (it replaces the camera track on the same
+sender); adding an SFU replaces step 3 and adds a mode in step 1.
 
 ## Contributing
 
