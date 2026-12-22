@@ -5,9 +5,13 @@
 // Muting and turning the camera off stop the tracks and the senders, they do
 // not just hide a tile. Walking out of the room closes every connection and
 // releases the camera and microphone.
+//
+// Screen sharing puts the shared screen on the same video sender the camera
+// uses, so starting and stopping a share never renegotiates the connection.
 
 const AUDIO_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
 const VIDEO_CONSTRAINTS = { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24, max: 30 } };
+const SCREEN_CONSTRAINTS = { video: { frameRate: { ideal: 15, max: 30 } }, audio: false };
 
 export function createMediaManager({ send, onEvent = () => {} }) {
   let selfId = null;
@@ -20,6 +24,8 @@ export function createMediaManager({ send, onEvent = () => {} }) {
   let mode = null;
   let micOn = false;
   let cameraOn = false;
+  let screenOn = false;
+  let cameraBeforeScreen = false;
   let joinToken = 0;
   const peers = new Map();
 
@@ -56,6 +62,13 @@ export function createMediaManager({ send, onEvent = () => {} }) {
     videoTrack = null;
     micOn = false;
     cameraOn = false;
+    screenOn = false;
+    cameraBeforeScreen = false;
+  }
+
+  function sendTracks() {
+    send({ t: 'call:tracks', audio: micOn, video: cameraOn || screenOn, screen: screenOn });
+    emit({ type: 'local', micOn, cameraOn, screenOn });
   }
 
   function closePeer(peerId) {
@@ -172,8 +185,9 @@ export function createMediaManager({ send, onEvent = () => {} }) {
     if (!roomId || message.roomId !== roomId) return;
     mode = message.mode;
 
-    if (mode === 'audio' && cameraOn) {
-      await setCamera(false);
+    if (mode === 'audio' && (cameraOn || screenOn)) {
+      if (screenOn) await setScreen(false, { restoreCamera: false });
+      if (cameraOn) await setCamera(false);
       emit({ type: 'note', message: 'More than eight people in the room, so everyone is audio only.' });
     }
 
@@ -224,7 +238,7 @@ export function createMediaManager({ send, onEvent = () => {} }) {
     attachToAllPeers();
 
     send({ t: 'call:join', mode: withVideo ? 'video' : 'audio' });
-    send({ t: 'call:tracks', audio: micOn, video: cameraOn });
+    sendTracks();
     emit({ type: 'joined', roomId, stream });
     return stream;
   }
@@ -251,12 +265,14 @@ export function createMediaManager({ send, onEvent = () => {} }) {
       micOn = false;
       attachToAllPeers();
     }
-    send({ t: 'call:tracks', audio: micOn, video: cameraOn });
-    emit({ type: 'local', micOn, cameraOn });
+    sendTracks();
   }
 
   async function setCamera(on) {
     if (!roomId) return;
+    // The camera and a shared screen use the same sender: turning the camera
+    // on ends the share.
+    if (screenOn) await setScreen(false, { restoreCamera: false, notify: false });
     const allowed = on && mode !== 'audio';
     if (allowed) {
       if (!videoTrack || videoTrack.readyState !== 'live') {
@@ -278,8 +294,69 @@ export function createMediaManager({ send, onEvent = () => {} }) {
       cameraOn = false;
       attachToAllPeers();
     }
-    send({ t: 'call:tracks', audio: micOn, video: cameraOn });
-    emit({ type: 'local', micOn, cameraOn });
+    sendTracks();
+  }
+
+  function canShareScreen() {
+    return typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function';
+  }
+
+  async function setScreen(on, { restoreCamera = true, notify = true } = {}) {
+    if (!roomId) return;
+    if (on) {
+      if (screenOn) return;
+      if (mode === 'audio') {
+        emit({ type: 'error', message: 'Screen sharing needs a video call, so it is off in rooms of more than eight.' });
+        return;
+      }
+      if (!canShareScreen()) {
+        emit({ type: 'error', message: 'This browser cannot share a screen.' });
+        return;
+      }
+      const token = joinToken;
+      let stream;
+      try {
+        stream = await navigator.mediaDevices.getDisplayMedia(SCREEN_CONSTRAINTS);
+      } catch (error) {
+        // Closing the picker is a choice, not an error worth a toast.
+        if (error?.name !== 'NotAllowedError' && error?.name !== 'AbortError') {
+          emit({ type: 'error', message: 'Could not share the screen.' });
+        }
+        return;
+      }
+      const track = stream.getVideoTracks()[0] ?? null;
+      if (!track || token !== joinToken || !roomId) {
+        for (const extra of stream.getTracks()) extra.stop();
+        return;
+      }
+      if ('contentHint' in track) track.contentHint = 'detail';
+      // The browser's own "Stop sharing" bar ends the track; follow it.
+      track.addEventListener('ended', () => {
+        if (screenOn && videoTrack === track) setScreen(false);
+      });
+      cameraBeforeScreen = cameraOn;
+      replaceLocalTrack('video', track);
+      videoTrack = track;
+      cameraOn = false;
+      screenOn = true;
+      attachToAllPeers();
+      sendTracks();
+      return;
+    }
+
+    if (!screenOn) return;
+    screenOn = false;
+    videoTrack?.stop();
+    replaceLocalTrack('video', null);
+    videoTrack = null;
+    attachToAllPeers();
+    const backToCamera = restoreCamera && cameraBeforeScreen && mode !== 'audio';
+    cameraBeforeScreen = false;
+    if (backToCamera) {
+      await setCamera(true);
+      return;
+    }
+    if (notify) sendTracks();
   }
 
   function leave({ notify = true } = {}) {
@@ -321,6 +398,7 @@ export function createMediaManager({ send, onEvent = () => {} }) {
       mode,
       micOn,
       cameraOn,
+      screenOn,
       limit,
       selfId,
       localTracks: (localStream?.getTracks() ?? []).map((track) => ({
@@ -349,13 +427,15 @@ export function createMediaManager({ send, onEvent = () => {} }) {
     leave,
     setMic,
     setCamera,
+    setScreen,
+    canShareScreen,
     handleCallState,
     handleSignal,
     remoteStreamFor,
     stats,
     debug,
     get state() {
-      return { roomId, mode, micOn, cameraOn, limit };
+      return { roomId, mode, micOn, cameraOn, screenOn, limit };
     },
     get localStream() {
       return localStream;

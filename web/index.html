@@ -46,7 +46,8 @@
       <div class="layout">
         <section class="stage">
           <canvas id="office"></canvas>
-          <p class="hint" id="hint">WASD or arrow keys to walk. Click the floor to walk there.</p>
+          <div class="reactions" id="reactions" role="toolbar" aria-label="React"></div>
+          <p class="hint" id="hint">WASD or arrow keys to walk. Click anywhere, even another room, and you walk there through the doors. Keys 1-8 react.</p>
         </section>
 
         <aside class="sidebar">
@@ -64,8 +65,13 @@
             <div class="call-actions">
               <button id="call-mute" class="ghost">Mute</button>
               <button id="call-camera" class="ghost">Camera off</button>
+              <button id="call-screen" class="ghost">Share screen</button>
               <button id="call-leave" class="ghost danger">Leave</button>
             </div>
+            <label class="toggle">
+              <input type="checkbox" id="spatial-toggle" checked />
+              Spatial audio: people further away sound quieter
+            </label>
             <p id="call-note" class="note"></p>
           </section>
 

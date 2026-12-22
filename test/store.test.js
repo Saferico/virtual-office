@@ -89,3 +89,35 @@ test('a malformed users file does not stop the server from starting', async () =
   const ada = await store.signIn('Ada', '');
   assert.equal(ada.isOwner, true);
 });
+
+test('repeated wrong passwords lock that name for a while, not the office', async () => {
+  let clock = 0;
+  const dataDir = makeTempDir();
+  const defaultLayoutPath = path.join(dataDir, 'default-office.json');
+  fs.writeFileSync(defaultLayoutPath, JSON.stringify(TEST_LAYOUT));
+  const store = createStore({ dataDir, defaultLayoutPath, now: () => clock });
+  await store.signIn('Eve', 'right');
+  for (let i = 0; i < 5; i += 1) {
+    await assert.rejects(store.signIn('Eve', 'wrong'), (error) => error.status === 401);
+  }
+  await assert.rejects(store.signIn('Eve', 'right'), (error) => error.status === 429, 'even the right password waits');
+  const other = await store.signIn('Finn', '');
+  assert.ok(other.id, 'other people can still sign in');
+  clock += 15000;
+  const back = await store.signIn('Eve', 'right');
+  assert.equal(back.name, 'Eve');
+});
+
+test('sessions and chat history are saved and read back', async () => {
+  const { store, dataDir } = makeStore();
+  const ada = await store.signIn('Ada', '');
+  store.saveSessions([{ hash: 'abc', userId: ada.id, createdAt: 1 }, { hash: 'gone', userId: 'nobody', createdAt: 1 }]);
+  store.saveChat({ office: [{ id: '1', fromId: ada.id, fromName: 'Ada', body: 'hi', ts: 'now' }, { nonsense: true }] });
+
+  const { store: reopened } = makeStore('', dataDir);
+  assert.deepEqual(reopened.loadSessions(), [{ hash: 'abc', userId: ada.id, createdAt: 1 }]);
+  const chat = reopened.loadChat();
+  assert.equal(chat.office.length, 1);
+  assert.equal(chat.office[0].body, 'hi');
+  assert.ok(!fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8').includes('token'));
+});

@@ -24,14 +24,42 @@ const SESSION_TTL_MS = 1000 * 60 * 60 * 24 * 30;
 const SESSION_SWEEP_MS = 1000 * 60 * 60;
 const MAX_BODY_BYTES = 256 * 1024;
 
-function json(res, status, body) {
+// Sent with every response. The client is one bundled script and one
+// stylesheet from this origin, so a strict policy costs nothing and stops an
+// injected script from running if a bug ever lets markup through.
+const SECURITY_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'referrer-policy': 'no-referrer',
+  'x-frame-options': 'DENY',
+  'cross-origin-opener-policy': 'same-origin',
+  'permissions-policy': 'camera=(self), microphone=(self), display-capture=(self), geolocation=()',
+  'content-security-policy': [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self'",
+    "img-src 'self' data: blob:",
+    "media-src 'self' blob:",
+    "connect-src 'self' ws: wss:",
+    "frame-ancestors 'none'",
+    "base-uri 'none'",
+    "form-action 'self'",
+  ].join('; '),
+};
+
+function json(res, status, body, extraHeaders = {}) {
   const payload = JSON.stringify(body);
   res.writeHead(status, {
+    ...SECURITY_HEADERS,
     'content-type': 'application/json; charset=utf-8',
     'content-length': Buffer.byteLength(payload),
     'cache-control': 'no-store',
+    ...extraHeaders,
   });
   res.end(payload);
+}
+
+function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('base64url');
 }
 
 function readBody(req) {
@@ -64,7 +92,7 @@ function serveStatic(config, req, res, pathname) {
   try {
     decoded = decodeURIComponent(pathname);
   } catch {
-    res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+    res.writeHead(400, { ...SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8' });
     res.end('Bad request\n');
     return;
   }
@@ -73,23 +101,24 @@ function serveStatic(config, req, res, pathname) {
   const target = path.resolve(root, relative);
   // A bare prefix check would also accept a sibling such as "public-old/".
   if (relative.includes('\0') || (target !== root && !target.startsWith(`${root}${path.sep}`))) {
-    res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
+    res.writeHead(403, { ...SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8' });
     res.end('Forbidden\n');
     return;
   }
   fs.stat(target, (error, stats) => {
     if (error || !stats.isFile()) {
       if (relative === 'index.html') {
-        res.writeHead(503, { 'content-type': 'text/plain; charset=utf-8' });
+        res.writeHead(503, { ...SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8' });
         res.end('The client has not been built yet. Run "npm run build" first.\n');
         return;
       }
-      res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+      res.writeHead(404, { ...SECURITY_HEADERS, 'content-type': 'text/plain; charset=utf-8' });
       res.end('Not found\n');
       return;
     }
     const type = CONTENT_TYPES[path.extname(target)] ?? 'application/octet-stream';
     res.writeHead(200, {
+      ...SECURITY_HEADERS,
       'content-type': type,
       'content-length': stats.size,
       'cache-control': relative === 'index.html' ? 'no-store' : 'public, max-age=60',
@@ -99,26 +128,57 @@ function serveStatic(config, req, res, pathname) {
 }
 
 export function createApp({ config = loadConfig(), store = null, logger = console } = {}) {
-  const sessions = new Map();
   const dataStore = store ?? createStore({
     dataDir: config.dataDir,
     defaultLayoutPath: config.defaultLayoutPath,
     ownerName: config.ownerName,
   });
 
+  // Keyed by a hash of the token. Saved to disk so a restart or a deploy does
+  // not sign the whole office out.
+  const sessions = new Map();
+  for (const entry of dataStore.loadSessions?.() ?? []) {
+    if (Date.now() - entry.createdAt <= SESSION_TTL_MS) {
+      sessions.set(entry.hash, { userId: entry.userId, createdAt: entry.createdAt });
+    }
+  }
+
+  let saveTimer = null;
+  function persistSessions() {
+    if (!dataStore.saveSessions) return;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSessions, 250);
+    saveTimer.unref?.();
+  }
+
+  function flushSessions() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    if (!dataStore.saveSessions) return;
+    try {
+      dataStore.saveSessions([...sessions.entries()].map(([hash, session]) => ({ hash, ...session })));
+    } catch (error) {
+      logger.warn?.('could not save sessions', error?.message);
+    }
+  }
+
   function issueToken(userId) {
     const token = crypto.randomBytes(24).toString('base64url');
-    sessions.set(token, { userId, createdAt: Date.now() });
+    sessions.set(hashToken(token), { userId, createdAt: Date.now() });
+    persistSessions();
     return token;
   }
 
   // The single place a token turns into a user, used by the HTTP API and the
   // WebSocket alike, so an expired session is refused on both.
   function userForToken(token) {
-    const session = token ? sessions.get(token) : null;
+    if (!token) return null;
+    const key = hashToken(token);
+    const session = sessions.get(key);
     if (!session) return null;
     if (Date.now() - session.createdAt > SESSION_TTL_MS) {
-      sessions.delete(token);
+      sessions.delete(key);
+      persistSessions();
       return null;
     }
     return dataStore.getUser(session.userId);
@@ -135,9 +195,14 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
 
   function sweepSessions() {
     const now = Date.now();
-    for (const [token, session] of sessions) {
-      if (now - session.createdAt > SESSION_TTL_MS) sessions.delete(token);
+    let removed = false;
+    for (const [key, session] of sessions) {
+      if (now - session.createdAt > SESSION_TTL_MS) {
+        sessions.delete(key);
+        removed = true;
+      }
     }
+    if (removed) persistSessions();
   }
 
   const realtime = createRealtime({
@@ -203,7 +268,8 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
       }
 
       if (pathname === '/api/session' && req.method === 'DELETE') {
-        sessions.delete(bearerToken(req));
+        const token = bearerToken(req);
+        if (token && sessions.delete(hashToken(token))) persistSessions();
         json(res, 200, { ok: true });
         return;
       }
@@ -221,7 +287,8 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
       serveStatic(config, req, res, pathname);
     } catch (error) {
       if (error instanceof AuthError) {
-        json(res, error.status ?? 400, { error: error.message, errors: error.errors });
+        const extra = error.status === 429 ? { 'retry-after': '15' } : {};
+        json(res, error.status ?? 400, { error: error.message, errors: error.errors }, extra);
         return;
       }
       logger.error?.('request failed', error);
@@ -248,6 +315,7 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
     async close() {
       clearInterval(sweeper);
       sweeper = null;
+      if (saveTimer) flushSessions();
       realtime.stop();
       await new Promise((resolve) => {
         server.close(() => resolve());

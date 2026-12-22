@@ -1,7 +1,7 @@
 // Presence is deliberately pure: a plain state object in, plain values out.
 // That keeps the room and proximity rules unit-testable without a socket.
 
-import { buildWalls, resolveMove, AVATAR_RADIUS } from '../shared/collision.js';
+import { buildWalls, resolveMove, clampToBounds, overlapsWall, AVATAR_RADIUS, WALL_CLEARANCE } from '../shared/collision.js';
 import { roomAt, spawnPoint } from '../shared/layout.js';
 import { distance } from '../shared/geometry.js';
 
@@ -33,15 +33,22 @@ export function setLayout(state, layout) {
 
 // A newcomer is nudged off the spawn point so two people arriving at the same
 // time do not stand inside each other.
+// A known position (someone reconnecting after a blip) is used as is when it
+// is still a legal place to stand, so they come back where they were.
+export function isStandable(state, x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return false;
+  const clamped = clampToBounds(state.layout, x, y, AVATAR_RADIUS);
+  if (Math.abs(clamped.x - x) > 1e-6 || Math.abs(clamped.y - y) > 1e-6) return false;
+  return !overlapsWall(state.walls, x, y, WALL_CLEARANCE);
+}
+
 export function addUser(state, { id, name, color, status = DEFAULT_STATUS, x, y }) {
   if (state.users.has(id)) return state.users.get(id);
   const spawn = spawnPoint(state.layout);
   const offset = (state.users.size % 8) * 26;
-  const desired = {
-    x: Number.isFinite(x) ? x : spawn.x + offset,
-    y: Number.isFinite(y) ? y : spawn.y + offset,
-  };
-  const placed = resolveMove(state.layout, state.walls, spawn, desired, AVATAR_RADIUS);
+  const placed = isStandable(state, x, y)
+    ? { x, y }
+    : resolveMove(state.layout, state.walls, spawn, { x: spawn.x + offset, y: spawn.y + offset }, AVATAR_RADIUS);
   const user = {
     id,
     name,

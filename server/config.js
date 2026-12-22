@@ -38,6 +38,9 @@ export function loadConfig(env = process.env) {
     tickMs: Number(env.TICK_MS ?? 80),
     maxStepPerMessage: 90,
     historyLimit: 200,
+    // Chat history is written to DATA_DIR so a restart keeps conversations.
+    // CHAT_HISTORY=off keeps it in memory only.
+    persistChat: !['off', 'false', '0', 'no'].includes(String(env.CHAT_HISTORY ?? 'on').trim().toLowerCase()),
     iceServers: parseIceServers(env),
   };
 }
