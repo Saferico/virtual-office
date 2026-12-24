@@ -10,10 +10,13 @@ import { OFFICE_CHANNEL, dmChannelId, roomChannelId } from '../shared/channels.j
 import { findPath } from '../shared/pathfind.js';
 import { spatialGain } from '../shared/spatial.js';
 import { REACTIONS, REACTION_MS } from '../shared/reactions.js';
+import { DOOR_REACH, distanceToRoom, isLockable, wallsFor } from '../shared/locks.js';
 
 const WALK_SPEED = 230; // world pixels per second
 const MOVE_SEND_MS = 90;
 const SPATIAL_UPDATE_MS = 200;
+const TYPING_SEND_MS = 2500;
+const TYPING_SHOW_MS = 4000;
 
 const els = {
   login: document.getElementById('login'),
@@ -41,6 +44,18 @@ const els = {
   callScreen: document.getElementById('call-screen'),
   spatialToggle: document.getElementById('spatial-toggle'),
   reactions: document.getElementById('reactions'),
+  notifyToggle: document.getElementById('notify-toggle'),
+  zoomIn: document.getElementById('zoom-in'),
+  zoomOut: document.getElementById('zoom-out'),
+  zoomFit: document.getElementById('zoom-fit'),
+  roomBar: document.getElementById('room-bar'),
+  roomBarText: document.getElementById('room-bar-text'),
+  roomBarAction: document.getElementById('room-bar-action'),
+  typing: document.getElementById('typing'),
+  knockBar: document.getElementById('knock-bar'),
+  knockText: document.getElementById('knock-text'),
+  knockAdmit: document.getElementById('knock-admit'),
+  knockIgnore: document.getElementById('knock-ignore'),
   callLeave: document.getElementById('call-leave'),
   callNote: document.getElementById('call-note'),
   tabs: [...document.querySelectorAll('.tab')],
@@ -75,6 +90,14 @@ const state = {
   stopWithin: 0,
   keys: new Set(),
   reactions: new Map(),
+  // Locked rooms from the server, and the walls this browser walks into:
+  // the floor plan's walls plus the doors of rooms it was not let into.
+  locks: [],
+  baseWalls: [],
+  typing: new Map(),
+  lastTypingSent: 0,
+  knock: null,
+  notify: localStorage.getItem('vo.notify') === 'on',
   spatial: localStorage.getItem('vo.spatial') !== 'off',
   lastSpatial: 0,
   near: [],
@@ -100,10 +123,11 @@ const state = {
 const socket = createSocket({
   onMessage: handleMessage,
   onClose: (event) => {
-    if (event.code === 4401) {
+    if (event.code === 4401 || event.code === 4403) {
       localStorage.removeItem('vo.token');
-      showToast('Your session ended. Sign in again.');
-      setTimeout(() => location.reload(), 1200);
+      media.leave({ notify: false });
+      showToast(event.code === 4403 ? 'The office owner removed you from the office.' : 'Your session ended. Sign in again.');
+      setTimeout(() => location.reload(), event.code === 4403 ? 2500 : 1200);
     }
   },
 });
@@ -264,6 +288,39 @@ function handleMessage(message) {
     case 'rtc:signal':
       media.handleSignal({ from: message.from, signal: message.signal });
       break;
+    case 'locks':
+      applyLocks(message.locks ?? []);
+      break;
+    case 'room:knock':
+      onKnock(message);
+      break;
+    case 'room:knocked':
+      showToast('You knocked. Someone inside can let you in.');
+      break;
+    case 'room:admitted':
+      showToast(`${message.byName} let you into ${message.roomName}.`);
+      break;
+    case 'typing':
+      if (message.id !== state.self?.id) {
+        state.typing.set(`${message.channelId}|${message.id}`, {
+          channelId: message.channelId,
+          name: message.name,
+          until: performance.now() + TYPING_SHOW_MS,
+        });
+        renderTyping();
+      }
+      break;
+    case 'chat:deleted': {
+      const list = state.channels.get(message.channelId);
+      if (list) {
+        state.channels.set(message.channelId, list.filter((entry) => entry.id !== message.messageId));
+        renderChat();
+      }
+      break;
+    }
+    case 'notice':
+      showToast(message.message);
+      break;
     case 'react':
       if (message.id && REACTIONS.includes(message.emoji)) {
         state.reactions.set(message.id, { emoji: message.emoji, at: performance.now() });
@@ -315,7 +372,8 @@ function onWelcome(message) {
   els.officeName.textContent = state.officeName;
   els.editToggle.hidden = !state.self.isOwner;
   state.office = normalizeLayout(message.office);
-  state.walls = buildWalls(state.office);
+  state.baseWalls = buildWalls(state.office);
+  applyLocks(message.locks ?? []);
   state.avatars = new Map((message.avatars ?? []).map((avatar) => [avatar.id, avatar]));
   state.me = { x: message.you.x, y: message.you.y };
   state.roomId = message.you.roomId;
@@ -336,6 +394,8 @@ function onWelcome(message) {
   renderPeople();
   renderChat();
   maybeShowJoinBar();
+  renderRoomBar();
+  renderNotifyToggle();
 }
 
 function onAvatars(avatars) {
@@ -349,13 +409,190 @@ function onAvatars(avatars) {
 
 function onOffice(raw) {
   state.office = normalizeLayout(raw);
-  state.walls = buildWalls(state.office);
+  state.baseWalls = buildWalls(state.office);
+  refreshWalls();
   if (editor.isOpen()) editor.renderList(els.editorRooms, { onError: showEditorError });
   // Room names appear in the people list and the chat context, so both follow
   // a floor plan change.
   renderPeople();
   updateChatContext();
 }
+
+/* Private rooms ----------------------------------------------------------- */
+
+function refreshWalls() {
+  state.walls = wallsFor(state.office, state.baseWalls, state.locks, state.self?.id);
+}
+
+function applyLocks(locks) {
+  state.locks = Array.isArray(locks) ? locks : [];
+  refreshWalls();
+  // A route planned through a door that just locked would walk into it.
+  if (state.path.length > 0 && state.target) walkTo(state.target, { stopWithin: state.stopWithin, quiet: true });
+  renderRoomBar();
+}
+
+function lockFor(roomId) {
+  return state.locks.find((lock) => lock.roomId === roomId) ?? null;
+}
+
+function lockedOut(lock) {
+  return Boolean(lock) && !lock.allowed.includes(state.self?.id);
+}
+
+// The bar at the bottom of the floor: lock the room you are in, or knock on
+// the locked room you are standing next to.
+function renderRoomBar() {
+  if (!state.office || !state.self) {
+    els.roomBar.hidden = true;
+    return;
+  }
+  const roomId = currentRoomId();
+  const room = roomId ? roomById(state.office, roomId) : null;
+  if (room && isLockable(room)) {
+    const lock = lockFor(room.id);
+    els.roomBarText.textContent = lock ? `🔒 ${room.name} is private` : `${room.name} is open`;
+    els.roomBarAction.textContent = lock ? 'Unlock' : 'Lock room';
+    els.roomBarAction.dataset.action = lock ? 'unlock' : 'lock';
+    els.roomBarAction.dataset.room = room.id;
+    els.roomBar.hidden = false;
+    return;
+  }
+  const nearLocked = state.office.rooms.find((candidate) => {
+    const lock = lockFor(candidate.id);
+    return lockedOut(lock) && distanceToRoom(candidate, state.me.x, state.me.y) <= DOOR_REACH;
+  });
+  if (nearLocked) {
+    els.roomBarText.textContent = `🔒 ${nearLocked.name} is private`;
+    els.roomBarAction.textContent = 'Knock';
+    els.roomBarAction.dataset.action = 'knock';
+    els.roomBarAction.dataset.room = nearLocked.id;
+    els.roomBar.hidden = false;
+    return;
+  }
+  els.roomBar.hidden = true;
+}
+
+els.roomBarAction.addEventListener('click', () => {
+  const { action, room } = els.roomBarAction.dataset;
+  if (action === 'lock') socket.send({ t: 'room:lock' });
+  else if (action === 'unlock') socket.send({ t: 'room:unlock', roomId: room });
+  else if (action === 'knock') socket.send({ t: 'room:knock', roomId: room });
+});
+
+function onKnock(message) {
+  state.knock = { roomId: message.roomId, userId: message.fromId };
+  const room = roomById(state.office, message.roomId);
+  els.knockText.textContent = `${message.fromName} is knocking on ${room?.name ?? 'the door'}`;
+  els.knockBar.hidden = false;
+  notify(`${message.fromName} is knocking`, `On ${room?.name ?? 'your room'}`);
+  clearTimeout(onKnock.timer);
+  onKnock.timer = setTimeout(() => {
+    els.knockBar.hidden = true;
+    state.knock = null;
+  }, 20000);
+}
+
+els.knockAdmit.addEventListener('click', () => {
+  if (state.knock) socket.send({ t: 'room:admit', roomId: state.knock.roomId, userId: state.knock.userId });
+  els.knockBar.hidden = true;
+  state.knock = null;
+});
+
+els.knockIgnore.addEventListener('click', () => {
+  els.knockBar.hidden = true;
+  state.knock = null;
+});
+
+/* Notifications ---------------------------------------------------------- */
+
+function notificationsSupported() {
+  return typeof Notification !== 'undefined';
+}
+
+function renderNotifyToggle() {
+  if (!notificationsSupported()) {
+    els.notifyToggle.hidden = true;
+    return;
+  }
+  const on = state.notify && Notification.permission === 'granted';
+  els.notifyToggle.textContent = on ? 'Notifications on' : 'Notifications off';
+  els.notifyToggle.classList.toggle('active', on);
+}
+
+els.notifyToggle.addEventListener('click', async () => {
+  if (!notificationsSupported()) return;
+  if (state.notify && Notification.permission === 'granted') {
+    state.notify = false;
+  } else {
+    const permission = Notification.permission === 'default' ? await Notification.requestPermission() : Notification.permission;
+    state.notify = permission === 'granted';
+    if (permission === 'denied') showToast('Notifications are blocked for this site in your browser settings.');
+  }
+  localStorage.setItem('vo.notify', state.notify ? 'on' : 'off');
+  renderNotifyToggle();
+});
+
+// Only while this tab is in the background; in front, the chat shows it.
+function notify(title, body) {
+  if (!document.hidden || !state.notify || !notificationsSupported() || Notification.permission !== 'granted') return;
+  try {
+    const note = new Notification(title, { body, tag: 'virtual-office', silent: false });
+    note.onclick = () => {
+      window.focus();
+      note.close();
+    };
+  } catch {
+    // Some browsers only allow notifications from a service worker.
+  }
+}
+
+function mentionsMe(body) {
+  const name = state.self?.name;
+  if (!name || typeof body !== 'string') return false;
+  return body.toLowerCase().includes(`@${name.toLowerCase()}`);
+}
+
+/* Typing ----------------------------------------------------------------- */
+
+function renderTyping() {
+  const now = performance.now();
+  const channelId = activeChannelId();
+  const names = [];
+  for (const [key, entry] of state.typing) {
+    if (entry.until < now) state.typing.delete(key);
+    else if (entry.channelId === channelId) names.push(entry.name);
+  }
+  els.typing.textContent =
+    names.length === 0
+      ? ''
+      : names.length === 1
+        ? `${names[0]} is typing…`
+        : names.length === 2
+          ? `${names[0]} and ${names[1]} are typing…`
+          : 'Several people are typing…';
+}
+
+setInterval(renderTyping, 1000);
+
+function currentChannelRequest() {
+  if (state.tab === 'office') return { kind: 'office' };
+  if (state.tab === 'room') {
+    const roomId = currentRoomId();
+    return roomId ? { kind: 'room', roomId } : null;
+  }
+  if (state.tab === 'dm') return state.dmPeer ? { kind: 'dm', peerId: state.dmPeer } : null;
+  return null;
+}
+
+els.chatInput.addEventListener('input', () => {
+  const now = performance.now();
+  if (!els.chatInput.value.trim() || now - state.lastTypingSent < TYPING_SEND_MS) return;
+  const channel = currentChannelRequest();
+  if (!channel) return;
+  state.lastTypingSent = now;
+  socket.send({ t: 'typing', channel });
+});
 
 function onChatMessage(channelId, message) {
   const list = state.channels.get(channelId) ?? [];
@@ -364,6 +601,11 @@ function onChatMessage(channelId, message) {
   state.channels.set(channelId, list);
   if (message.fromId !== state.self?.id && (channelId !== activeChannelId() || document.hidden)) {
     state.unread.set(channelId, (state.unread.get(channelId) ?? 0) + 1);
+  }
+  if (message.fromId !== state.self?.id) {
+    state.typing.delete(`${channelId}|${message.fromId}`);
+    if (channelId.startsWith('dm:')) notify(`${message.fromName} (nearby)`, message.body);
+    else if (mentionsMe(message.body)) notify(`${message.fromName} mentioned you`, message.body);
   }
   renderChat();
 }
@@ -425,6 +667,18 @@ window.addEventListener('keydown', (event) => {
     stopWalking();
     return;
   }
+  if (event.key === '+' || event.key === '=') {
+    renderer.zoomBy(1.25);
+    return;
+  }
+  if (event.key === '-' || event.key === '_') {
+    renderer.zoomBy(1 / 1.25);
+    return;
+  }
+  if (event.key === '0') {
+    renderer.setZoom(1);
+    return;
+  }
   const direction = KEY_MAP[event.key?.toLowerCase()];
   if (!direction) return;
   event.preventDefault();
@@ -458,13 +712,18 @@ function stopWalking() {
 
 // Walk to a point by a route around the walls. `stopWithin` stops short of
 // the goal, which is how walking up to a person ends next to them.
-function walkTo(point, { stopWithin = 0 } = {}) {
+function walkTo(point, { stopWithin = 0, quiet = false } = {}) {
   if (!state.office) return;
   const route = findPath(state.office, state.walls, state.me, point);
   if (!route || route.length === 0) {
     stopWalking();
-    showToast('There is no way to walk there.');
+    if (!quiet) showToast('There is no way to walk there.');
     return;
+  }
+  const goalRoom = roomAt(state.office, point.x, point.y);
+  const last = route[route.length - 1];
+  if (!quiet && goalRoom && lockedOut(lockFor(goalRoom.id)) && roomAt(state.office, last.x, last.y)?.id !== goalRoom.id) {
+    showToast(`${goalRoom.name} is private. Walk to the door and knock.`);
   }
   state.path = route;
   state.target = route[route.length - 1];
@@ -486,6 +745,20 @@ for (const [index, emoji] of REACTIONS.entries()) {
   button.addEventListener('click', () => sendReaction(emoji));
   els.reactions.append(button);
 }
+
+// Zoom with the wheel or a trackpad pinch; the camera follows your avatar.
+els.canvas.addEventListener(
+  'wheel',
+  (event) => {
+    event.preventDefault();
+    renderer.zoomBy(Math.exp(-event.deltaY * 0.0015));
+  },
+  { passive: false },
+);
+
+els.zoomIn.addEventListener('click', () => renderer.zoomBy(1.25));
+els.zoomOut.addEventListener('click', () => renderer.zoomBy(1 / 1.25));
+els.zoomFit.addEventListener('click', () => renderer.setZoom(1));
 
 els.canvas.addEventListener('pointermove', (event) => {
   if (!editor.isOpen()) return;
@@ -573,10 +846,15 @@ function frame(now) {
     step(delta);
     flushMove(now);
     updateSpatialAudio(now);
+    if (now - (frame.lastRoomBar ?? 0) > 250) {
+      frame.lastRoomBar = now;
+      renderRoomBar();
+    }
     const roomId = currentRoomId();
     if (roomId !== state.roomId) {
       state.roomId = roomId;
       syncCurrentCall();
+      renderRoomBar();
       updateChatContext();
       maybeShowJoinBar();
       if (media.state.roomId && media.state.roomId !== roomId) {
@@ -614,6 +892,7 @@ function draw() {
     target: state.target,
     path: state.path,
     reactions: activeReactions(),
+    locks: state.locks,
     callPeers: allCallPeerIds(),
     proximityRadius: state.proximityRadius,
     editor: editor.isOpen() ? editor.scene() : {},
@@ -679,6 +958,21 @@ function renderPeople() {
       }
 
       item.append(swatch, who, tag);
+      // The owner can remove someone from the office (it ends their sign-in).
+      if (state.self?.isOwner && person.id !== state.self.id) {
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'ghost danger remove';
+        remove.textContent = 'Remove';
+        remove.title = `Remove ${person.name} from the office`;
+        remove.addEventListener('click', (event) => {
+          event.stopPropagation();
+          if (window.confirm(`Remove ${person.name} from the office? They will be signed out.`)) {
+            socket.send({ t: 'admin:kick', userId: person.id });
+          }
+        });
+        item.append(remove);
+      }
       // Someone within earshot can be picked for the Nearby chat, which
       // matters when more than one person is standing close.
       // Anyone further away can be walked to, around the walls, so finding a
@@ -780,7 +1074,18 @@ function renderMessages(channelId) {
     const body = document.createElement('span');
     body.className = 'body';
     body.textContent = message.body;
+    if (message.fromId !== state.self?.id && mentionsMe(message.body)) item.classList.add('mention');
     item.append(who, body);
+    if (message.id && (message.fromId === state.self?.id || state.self?.isOwner)) {
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'delete';
+      remove.textContent = '×';
+      remove.title = 'Delete this message';
+      remove.setAttribute('aria-label', 'Delete this message');
+      remove.addEventListener('click', () => socket.send({ t: 'chat:delete', channelId, messageId: message.id }));
+      who.append(remove);
+    }
     els.messages.append(item);
   }
   els.messages.scrollTop = els.messages.scrollHeight;
@@ -788,6 +1093,7 @@ function renderMessages(channelId) {
 
 function renderChat() {
   updateChatContext();
+  renderTyping();
 }
 
 for (const tab of els.tabs) {
@@ -1063,7 +1369,11 @@ els.editToggle.addEventListener('click', () => {
   editor.setOpen(open);
   els.editor.hidden = !open;
   els.editToggle.textContent = open ? 'Stop editing' : 'Edit floor plan';
-  if (open) editor.renderList(els.editorRooms, { onError: showEditorError });
+  if (open) {
+    // The editor shows the whole floor, so a room can be drawn anywhere.
+    renderer.setZoom(1);
+    editor.renderList(els.editorRooms, { onError: showEditorError });
+  }
 });
 
 els.editorDraw.addEventListener('click', () => {

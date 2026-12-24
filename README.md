@@ -17,13 +17,25 @@ Self-hosted, one command, no paid services anywhere in the stack.
   A click on another room finds the way through the doorways, and the route is
   drawn on the floor. Walls and doorways are real: the server checks every
   step, so nobody walks through a wall.
+- **Private rooms.** Lock a meeting room or an office from inside: its doors
+  close for everyone else (the server enforces it, so nobody walks through).
+  Outsiders walk up and knock, anyone inside can let them in, and the room
+  opens again once its people leave.
+- **Zoom and a mini-map.** Wheel, pinch, the + and − buttons or the keys zoom
+  the floor; the camera follows you and a mini-map shows where you are.
 - **Find anyone in one click.** Click a name in the people list and you walk
   over to them; once you are close, the same click opens a direct chat.
 - **Presence.** Who is online, which room they are in, and a status each person
   sets: available, busy or away.
 - **Proximity chat.** Walk up to someone and a direct chat opens. Walk away and it
   closes, with the history kept. Plus a channel per room and one for the whole
-  office, unread counts on each tab and in the browser tab's title.
+  office, unread counts on each tab and in the browser tab's title. You see
+  when someone is typing, `@Name` mentions are highlighted, and anyone can
+  delete their own messages.
+- **Desktop notifications** (opt in) for direct messages, mentions and knocks
+  while the tab is in the background.
+- **Owner tools.** The owner edits the floor plan, can delete any message, and
+  can remove someone from the office, which ends their sign-in.
 - **Chat that survives a restart.** History is saved to `DATA_DIR`, and so are
   sign-ins, so a deploy does not log the office out or wipe the conversation.
 - **Reactions.** 👋 👍 ❤️ 😂 🎉 👏 ☕ ❓ float over your avatar for everyone to see.
@@ -193,6 +205,7 @@ Next, in rough order:
   sense. `server/media.js` is where the mode decision lives, so an SFU becomes a
   second mode next to `video` and `audio`.
 - **A persistent floor plan editor with desks**, not just rooms.
+- **Invite-only offices**: owner-approved accounts instead of open sign-up.
 - **Multiple office instances behind one presence store**, so the server stops
   being a single process.
 

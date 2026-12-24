@@ -180,6 +180,50 @@ input:focus, select:focus, button:focus-visible {
 .people-list li.person.far:focus-visible { background: #1a2438; outline: none; }
 .people-list li.person.far:hover .who::after { content: ' · walk here'; color: var(--accent); font-size: 11px; }
 
+/* Zoom, private rooms, knocks -------------------------------------------- */
+.zoom {
+  position: absolute;
+  right: 14px;
+  top: 12px;
+  display: flex;
+  gap: 4px;
+  z-index: 5;
+}
+.zoom button { padding: 4px 10px; font-size: 14px; background: rgba(19, 26, 42, 0.86); }
+.room-bar,
+.knock-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+  box-shadow: 0 12px 30px rgba(0, 0, 0, 0.4);
+  font-size: 13px;
+}
+.room-bar { position: absolute; left: 50%; transform: translateX(-50%); bottom: 54px; z-index: 6; }
+.room-bar button, .knock-bar button { padding: 5px 12px; font-size: 12px; }
+.knock-bar { position: fixed; top: 112px; left: 50%; transform: translateX(-50%); z-index: 36; border-color: var(--amber); }
+.typing { margin: -4px 0 6px; min-height: 1.2em; font-size: 11px; color: var(--muted); font-style: italic; }
+.messages li { position: relative; }
+.messages li.mention .body { box-shadow: inset 3px 0 0 var(--amber); background: #2a2a22; }
+.messages .delete {
+  margin-left: 6px;
+  padding: 0 4px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  visibility: hidden;
+}
+.messages li:hover .delete, .messages .delete:focus-visible { visibility: visible; }
+.messages .delete:hover { color: var(--red); }
+.people-list .remove { padding: 1px 6px; font-size: 10px; margin-left: 4px; }
+#notify-toggle.active { color: var(--green); border-color: var(--green); }
+
 /* Reactions -------------------------------------------------------------- */
 .reactions {
   position: absolute;
