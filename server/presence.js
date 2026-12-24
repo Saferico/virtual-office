@@ -4,6 +4,7 @@
 import { buildWalls, resolveMove, clampToBounds, overlapsWall, AVATAR_RADIUS, WALL_CLEARANCE } from '../shared/collision.js';
 import { roomAt, spawnPoint } from '../shared/layout.js';
 import { distance } from '../shared/geometry.js';
+import { LOCK_MARGIN, distanceToRoom, isLockable, wallsFor } from '../shared/locks.js';
 
 export const STATUSES = ['available', 'busy', 'away'];
 export const DEFAULT_STATUS = 'available';
@@ -13,6 +14,8 @@ export function createPresence(layout, { proximityRadius = DEFAULT_PROXIMITY_RAD
   return {
     layout,
     walls: buildWalls(layout),
+    // roomId -> { roomId, by, allowed: Set<userId> }
+    locks: new Map(),
     proximityRadius,
     users: new Map(),
     seq: 0,
@@ -22,6 +25,9 @@ export function createPresence(layout, { proximityRadius = DEFAULT_PROXIMITY_RAD
 export function setLayout(state, layout) {
   state.layout = layout;
   state.walls = buildWalls(layout);
+  for (const roomId of [...state.locks.keys()]) {
+    if (!isLockable(layout.rooms.find((room) => room.id === roomId))) state.locks.delete(roomId);
+  }
   for (const user of state.users.values()) {
     const clamped = resolveMove(layout, state.walls, user, user);
     user.x = clamped.x;
@@ -94,11 +100,65 @@ export function setPosition(state, id, x, y, { maxStep = 90 } = {}) {
     target = { x: user.x + (x - user.x) * ratio, y: user.y + (y - user.y) * ratio };
   }
 
-  const accepted = resolveMove(state.layout, state.walls, { x: user.x, y: user.y }, target, AVATAR_RADIUS);
+  const walls = wallsFor(state.layout, state.walls, state.locks, id);
+  const accepted = resolveMove(state.layout, walls, { x: user.x, y: user.y }, target, AVATAR_RADIUS);
   user.x = accepted.x;
   user.y = accepted.y;
   user.roomId = roomAt(state.layout, user.x, user.y)?.id ?? null;
   return accepted;
+}
+
+/* Private rooms ----------------------------------------------------------- */
+
+// Lock the room the user stands in. Everyone in or at the edge of the room
+// when it locks is let in, so nobody standing in a doorway gets trapped.
+export function lockRoom(state, userId) {
+  const user = state.users.get(userId);
+  if (!user?.roomId) return { error: 'Stand in a room to lock it' };
+  const room = state.layout.rooms.find((candidate) => candidate.id === user.roomId);
+  if (!isLockable(room)) return { error: 'Only meeting rooms and offices can be locked' };
+  const allowed = new Set();
+  for (const other of state.users.values()) {
+    if (distanceToRoom(room, other.x, other.y) <= LOCK_MARGIN) allowed.add(other.id);
+  }
+  state.locks.set(room.id, { roomId: room.id, by: userId, allowed });
+  return { roomId: room.id };
+}
+
+export function unlockRoom(state, userId, roomId, { force = false } = {}) {
+  const lock = state.locks.get(roomId);
+  if (!lock) return { error: 'That room is not locked' };
+  const user = state.users.get(userId);
+  if (!force && (!user || user.roomId !== roomId)) return { error: 'Only someone inside can unlock the room' };
+  state.locks.delete(roomId);
+  return { roomId };
+}
+
+export function admitToRoom(state, userId, roomId, guestId) {
+  const lock = state.locks.get(roomId);
+  if (!lock) return { error: 'That room is not locked' };
+  const user = state.users.get(userId);
+  if (!user || user.roomId !== roomId) return { error: 'Only someone inside can let people in' };
+  if (!state.users.has(guestId)) return { error: 'That person is not in the office' };
+  lock.allowed.add(guestId);
+  return { roomId, guestId };
+}
+
+// A room locks for its people; once none of them is inside, it opens again.
+export function releaseEmptyLocks(state) {
+  const released = [];
+  for (const [roomId, lock] of state.locks) {
+    const someoneInside = [...state.users.values()].some((user) => user.roomId === roomId && lock.allowed.has(user.id));
+    if (!someoneInside) {
+      state.locks.delete(roomId);
+      released.push(roomId);
+    }
+  }
+  return released;
+}
+
+export function locksSnapshot(state) {
+  return [...state.locks.values()].map((lock) => ({ roomId: lock.roomId, by: lock.by, allowed: [...lock.allowed] }));
 }
 
 export function roomOf(state, id) {

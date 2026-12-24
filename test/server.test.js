@@ -497,3 +497,127 @@ test('responses carry security headers', async () => {
     assert.equal(response.headers.get('x-frame-options'), 'DENY');
   });
 });
+
+// Walk through the studio's east door into the den, one legal step at a time.
+const TO_DEN = [
+  { x: 240, y: 180 },
+  { x: 320, y: 180 },
+  { x: 390, y: 180 },
+  { x: 460, y: 180 },
+  { x: 540, y: 180 },
+];
+
+async function walkPath(socket, points) {
+  for (const point of points) {
+    socket.send({ t: 'move', ...point });
+    await sleep(15);
+  }
+}
+
+test('a locked room keeps people out until someone inside lets them in', async () => {
+  await withServer(async ({ port, url, app }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    const boWelcome = await boSocket.waitFor((message) => message.t === 'welcome');
+    assert.deepEqual(boWelcome.locks, []);
+
+    await walkPath(adaSocket, TO_DEN);
+    assert.equal(app.realtime.state.users.get(ada.user.id).roomId, 'den');
+    adaSocket.send({ t: 'room:lock' });
+    const locks = await boSocket.waitFor((message) => message.t === 'locks' && message.locks.length === 1, { label: 'lock' });
+    assert.equal(locks.locks[0].roomId, 'den');
+
+    await walkPath(boSocket, TO_DEN);
+    assert.notEqual(app.realtime.state.users.get(bo.user.id).roomId, 'den', 'Bo is stopped at the door');
+
+    boSocket.send({ t: 'room:knock', roomId: 'den' });
+    const knock = await adaSocket.waitFor((message) => message.t === 'room:knock', { label: 'knock' });
+    assert.equal(knock.fromId, bo.user.id);
+
+    adaSocket.send({ t: 'room:admit', roomId: 'den', userId: bo.user.id });
+    await boSocket.waitFor((message) => message.t === 'room:admitted', { label: 'admitted' });
+    await walkPath(boSocket, TO_DEN.slice(-2));
+    assert.equal(app.realtime.state.users.get(bo.user.id).roomId, 'den');
+
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('typing shows to the people who would get the message', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+    adaSocket.send({ t: 'typing', channel: { kind: 'office' } });
+    const typing = await boSocket.waitFor((message) => message.t === 'typing', { label: 'typing' });
+    assert.equal(typing.id, ada.user.id);
+    assert.equal(typing.channelId, 'office');
+    await sleep(60);
+    assert.equal(adaSocket.messages.filter((message) => message.t === 'typing').length, 0, 'not echoed to the typist');
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('people delete their own messages, and only the owner deletes others', async () => {
+  await withServer(async ({ port, url, app }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+
+    boSocket.send({ t: 'chat', channel: { kind: 'office' }, body: 'from Bo' });
+    const bosMessage = (await adaSocket.waitFor((message) => message.t === 'chat' && message.message.body === 'from Bo')).message;
+    adaSocket.send({ t: 'chat', channel: { kind: 'office' }, body: 'from Ada' });
+    const adasMessage = (await boSocket.waitFor((message) => message.t === 'chat' && message.message.body === 'from Ada')).message;
+
+    boSocket.send({ t: 'chat:delete', channelId: 'office', messageId: adasMessage.id });
+    await boSocket.waitFor((message) => message.t === 'error' && /own messages/.test(message.message), { label: 'refused' });
+
+    adaSocket.send({ t: 'chat:delete', channelId: 'office', messageId: bosMessage.id });
+    const deleted = await boSocket.waitFor((message) => message.t === 'chat:deleted', { label: 'owner delete' });
+    assert.equal(deleted.messageId, bosMessage.id);
+    const left = app.realtime.history.byChannel.get('office').map((message) => message.body);
+    assert.deepEqual(left, ['from Ada']);
+    adaSocket.close();
+    boSocket.close();
+  });
+});
+
+test('the owner can remove someone, which ends their sign-in', async () => {
+  await withServer(async ({ port, url }) => {
+    const ada = await signIn(url, 'Ada');
+    const bo = await signIn(url, 'Bo');
+    const adaSocket = connectSocket(port, ada.token);
+    const boSocket = connectSocket(port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    await boSocket.waitFor((message) => message.t === 'welcome');
+
+    boSocket.send({ t: 'admin:kick', userId: ada.user.id });
+    await boSocket.waitFor((message) => message.t === 'error' && /owner/.test(message.message), { label: 'guest refused' });
+
+    adaSocket.send({ t: 'admin:kick', userId: bo.user.id });
+    const closed = await boSocket.closed;
+    assert.equal(closed.code, 4403);
+    const session = await fetch(`${url}/api/session`, { headers: { authorization: `Bearer ${bo.token}` } });
+    assert.equal(session.status, 401);
+    adaSocket.close();
+  });
+});

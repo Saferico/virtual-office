@@ -205,10 +205,23 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
     if (removed) persistSessions();
   }
 
+  // Ends every sign-in a person has, used when the owner removes someone.
+  function revokeUser(userId) {
+    let removed = false;
+    for (const [key, session] of sessions) {
+      if (session.userId === userId) {
+        sessions.delete(key);
+        removed = true;
+      }
+    }
+    if (removed) persistSessions();
+  }
+
   const realtime = createRealtime({
     store: dataStore,
     config,
     authenticate: userForToken,
+    revokeUser,
     officeName: config.officeName,
     logger,
   });

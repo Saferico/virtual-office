@@ -2,6 +2,10 @@
 // stay legible at any window size, while positions stay in world units.
 
 import { roomWalls, AVATAR_RADIUS } from '../shared/collision.js';
+import { doorWalls } from '../shared/locks.js';
+
+export const MIN_ZOOM = 1;
+export const MAX_ZOOM = 4;
 
 const ROOM_STYLE = {
   open: { fill: '#16223a', edge: '#2c4166' },
@@ -17,7 +21,7 @@ const STATUS_COLOR = { available: '#3ecf8e', busy: '#f6709b', away: '#ffd166' };
 
 export function createRenderer(canvas) {
   const ctx = canvas.getContext('2d');
-  const view = { scale: 1, offsetX: 0, offsetY: 0, width: 0, height: 0 };
+  const view = { scale: 1, offsetX: 0, offsetY: 0, width: 0, height: 0, zoom: 1 };
 
   function resize() {
     const rect = canvas.getBoundingClientRect();
@@ -29,15 +33,32 @@ export function createRenderer(canvas) {
     view.height = rect.height;
   }
 
-  function fit(office) {
+  // At zoom 1 the whole office fits. Zoomed in, the camera centres on the
+  // focus (your avatar) but never scrolls past the edge of the floor.
+  function fit(office, focus) {
     const padding = 24;
-    const scale = Math.min(
+    const base = Math.min(
       (view.width - padding * 2) / office.width,
       (view.height - padding * 2) / office.height,
     );
-    view.scale = Math.max(0.15, scale);
-    view.offsetX = (view.width - office.width * view.scale) / 2;
-    view.offsetY = (view.height - office.height * view.scale) / 2;
+    view.scale = Math.max(0.15, base) * view.zoom;
+    const axis = (size, worldSize, centre) => {
+      const span = worldSize * view.scale;
+      if (span <= size - padding * 2 || !Number.isFinite(centre)) return (size - span) / 2;
+      const offset = size / 2 - centre * view.scale;
+      return Math.min(padding, Math.max(size - span - padding, offset));
+    };
+    view.offsetX = axis(view.width, office.width, focus?.x);
+    view.offsetY = axis(view.height, office.height, focus?.y);
+  }
+
+  function setZoom(value) {
+    view.zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, Number(value) || 1));
+    return view.zoom;
+  }
+
+  function zoomBy(factor) {
+    return setZoom(view.zoom * factor);
   }
 
   const px = (x) => view.offsetX + x * view.scale;
@@ -137,15 +158,37 @@ export function createRenderer(canvas) {
     }
   }
 
-  function drawRoomLabels(office) {
+  // A locked room's doorways are drawn shut, in red.
+  function drawLocks(office, locks) {
+    if (!locks || locks.length === 0) return;
+    ctx.save();
+    ctx.lineCap = 'round';
+    ctx.strokeStyle = 'rgba(246, 112, 155, 0.85)';
+    ctx.lineWidth = Math.max(2, s(4));
+    ctx.setLineDash([6, 5]);
+    for (const lock of locks) {
+      const room = office.rooms.find((candidate) => candidate.id === lock.roomId);
+      if (!room) continue;
+      for (const wall of doorWalls(room)) {
+        ctx.beginPath();
+        ctx.moveTo(px(wall.x1), py(wall.y1));
+        ctx.lineTo(px(wall.x2), py(wall.y2));
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
+  function drawRoomLabels(office, locks) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    const locked = new Set((locks ?? []).map((lock) => lock.roomId));
     for (const room of office.rooms) {
       const cx = px(room.x + room.w / 2);
       const cy = py(room.y) + 14;
       ctx.font = '600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-      ctx.fillStyle = 'rgba(200, 214, 238, 0.78)';
-      ctx.fillText(room.name, cx, cy);
+      ctx.fillStyle = locked.has(room.id) ? 'rgba(246, 112, 155, 0.95)' : 'rgba(200, 214, 238, 0.78)';
+      ctx.fillText(locked.has(room.id) ? `🔒 ${room.name}` : room.name, cx, cy);
     }
     ctx.font = '9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     ctx.fillStyle = 'rgba(160, 176, 205, 0.45)';
@@ -316,16 +359,56 @@ export function createRenderer(canvas) {
     }
   }
 
+  // Zoomed in, a small overview in the corner shows where you are.
+  function drawMinimap(office, avatars, selfId, locks) {
+    if (view.zoom <= 1.01) return;
+    const width = Math.min(180, view.width * 0.3);
+    const scale = width / office.width;
+    const height = office.height * scale;
+    const left = view.width - width - 14;
+    const top = view.height - height - 14;
+    ctx.save();
+    ctx.fillStyle = 'rgba(8, 12, 21, 0.86)';
+    ctx.strokeStyle = 'rgba(120, 150, 200, 0.35)';
+    ctx.lineWidth = 1;
+    roundedRect(left - 4, top - 4, width + 8, height + 8, 8);
+    ctx.fill();
+    ctx.stroke();
+    const locked = new Set((locks ?? []).map((lock) => lock.roomId));
+    for (const room of office.rooms) {
+      ctx.fillStyle = locked.has(room.id) ? 'rgba(246, 112, 155, 0.35)' : 'rgba(79, 124, 255, 0.22)';
+      ctx.fillRect(left + room.x * scale, top + room.y * scale, room.w * scale, room.h * scale);
+    }
+    for (const avatar of avatars.values()) {
+      ctx.fillStyle = avatar.id === selfId ? '#ffffff' : avatar.color;
+      ctx.beginPath();
+      ctx.arc(left + avatar.x * scale, top + avatar.y * scale, avatar.id === selfId ? 3 : 2.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // The part of the floor on screen right now.
+    const viewX = (-view.offsetX / view.scale) * scale;
+    const viewY = (-view.offsetY / view.scale) * scale;
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
+    ctx.strokeRect(
+      left + Math.max(0, viewX),
+      top + Math.max(0, viewY),
+      Math.min(width, (view.width / view.scale) * scale),
+      Math.min(height, (view.height / view.scale) * scale),
+    );
+    ctx.restore();
+  }
+
   function draw(scene) {
-    const { office, avatars, selfId, near, target, path, reactions, callPeers, proximityRadius, editor } = scene;
+    const { office, avatars, selfId, near, target, path, reactions, locks, callPeers, proximityRadius, editor } = scene;
     resizeIfNeeded();
-    fit(office);
+    fit(office, avatars.get(selfId));
     drawFloor(office);
     drawRooms(office);
     drawProps(office);
     drawEditor(office, editor ?? {});
     drawWalls(office);
-    drawRoomLabels(office);
+    drawLocks(office, locks);
+    drawRoomLabels(office, locks);
     drawNearLinks(avatars, near, selfId);
     drawPath(avatars.get(selfId), path);
     drawTarget(target);
@@ -335,6 +418,7 @@ export function createRenderer(canvas) {
       drawAvatar(avatar, { selfId, callRoomPeers: callPeers, proximityRadius });
     }
     for (const avatar of list) drawReaction(avatar, reactions?.get(avatar.id));
+    drawMinimap(office, avatars, selfId, locks);
   }
 
   let lastWidth = 0;
@@ -349,5 +433,5 @@ export function createRenderer(canvas) {
   }
 
   resize();
-  return { draw, screenToWorld, view };
+  return { draw, screenToWorld, view, setZoom, zoomBy };
 }

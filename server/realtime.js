@@ -6,6 +6,8 @@ import * as presence from './presence.js';
 import * as media from './media.js';
 import { createLimiter } from './ratelimit.js';
 import { isReaction } from '../shared/reactions.js';
+import { DOOR_REACH, distanceToRoom } from '../shared/locks.js';
+import { roomAt, roomById } from '../shared/layout.js';
 import {
   OFFICE_CHANNEL,
   appendMessage,
@@ -29,7 +31,10 @@ const MAX_BODY_LENGTH = 2000;
 const REJOIN_WINDOW_MS = 15 * 60 * 1000;
 const CHAT_SAVE_DELAY_MS = 1000;
 
-export function createRealtime({ store, config, authenticate, officeName, logger = console }) {
+const TYPING_LIMIT = { capacity: 3, refillPerSecond: 0.5 };
+const KNOCK_LIMIT = { capacity: 1, refillPerSecond: 0.2 };
+
+export function createRealtime({ store, config, authenticate, revokeUser = () => {}, officeName, logger = console }) {
   const state = presence.createPresence(store.getLayout(), { proximityRadius: config.proximityRadius });
   const calls = media.createMediaState();
   const history = createHistory(config.historyLimit);
@@ -42,6 +47,8 @@ export function createRealtime({ store, config, authenticate, officeName, logger
   // not enough to flood a room.
   const chatLimiter = createLimiter({ capacity: 8, refillPerSecond: 1 });
   const reactionLimiter = createLimiter({ capacity: 4, refillPerSecond: 1 });
+  const typingLimiter = createLimiter(TYPING_LIMIT);
+  const knockLimiter = createLimiter(KNOCK_LIMIT);
   const lastPositions = new Map();
   let chatSaveTimer = null;
   let ticks = 0;
@@ -88,6 +95,21 @@ export function createRealtime({ store, config, authenticate, officeName, logger
 
   function broadcastAll(payload) {
     for (const ws of wss?.clients ?? []) send(ws, payload);
+  }
+
+  function locksPayload() {
+    return { t: 'locks', locks: presence.locksSnapshot(state) };
+  }
+
+  // A room opens again once none of the people let in are inside.
+  function releaseLocks() {
+    const released = presence.releaseEmptyLocks(state);
+    if (released.length > 0) broadcastAll(locksPayload());
+    return released;
+  }
+
+  function usersInRoom(roomId) {
+    return [...state.users.values()].filter((user) => user.roomId === roomId).map((user) => user.id);
   }
 
   function avatarsPayload() {
@@ -194,7 +216,112 @@ export function createRealtime({ store, config, authenticate, officeName, logger
       // Everyone's people list and call badges depend on which room an avatar is in.
       broadcastAll(avatarsPayload());
       reconcileCalls();
+      if (previousRoom && state.locks.has(previousRoom)) releaseLocks();
     }
+  }
+
+  function handleLock(user, ws) {
+    const result = presence.lockRoom(state, user.id);
+    if (result.error) {
+      send(ws, { t: 'error', message: result.error });
+      return;
+    }
+    broadcastAll(locksPayload());
+  }
+
+  function handleUnlock(user, ws, message) {
+    const roomId = String(message.roomId ?? user.roomId ?? '');
+    const result = presence.unlockRoom(state, user.id, roomId, { force: store.isOwner(user.id) });
+    if (result.error) {
+      send(ws, { t: 'error', message: result.error });
+      return;
+    }
+    broadcastAll(locksPayload());
+  }
+
+  // Knocking only works from close to the room, and the people inside hear it.
+  function handleKnock(user, ws, message) {
+    const roomId = String(message.roomId ?? '');
+    const room = roomById(state.layout, roomId);
+    if (!room || !state.locks.has(roomId)) {
+      send(ws, { t: 'error', message: 'That room is open, walk right in' });
+      return;
+    }
+    if (distanceToRoom(room, user.x, user.y) > DOOR_REACH) {
+      send(ws, { t: 'error', message: 'Walk up to the door to knock' });
+      return;
+    }
+    if (!knockLimiter.take(user.id)) {
+      send(ws, { t: 'error', message: 'You just knocked. Give them a moment.' });
+      return;
+    }
+    sendToUsers(usersInRoom(roomId), { t: 'room:knock', roomId, fromId: user.id, fromName: user.name });
+    send(ws, { t: 'room:knocked', roomId });
+  }
+
+  function handleAdmit(user, ws, message) {
+    const roomId = String(message.roomId ?? user.roomId ?? '');
+    const guestId = String(message.userId ?? '');
+    const result = presence.admitToRoom(state, user.id, roomId, guestId);
+    if (result.error) {
+      send(ws, { t: 'error', message: result.error });
+      return;
+    }
+    broadcastAll(locksPayload());
+    const room = roomById(state.layout, roomId);
+    sendToUsers([guestId], { t: 'room:admitted', roomId, byName: user.name, roomName: room?.name ?? 'the room' });
+  }
+
+  // "Ada is typing" for the people who would receive the message.
+  function handleTyping(user, ws, message) {
+    if (!typingLimiter.take(user.id)) return;
+    const channel = resolveChannel(message.channel, {
+      selfId: user.id,
+      roomId: user.roomId,
+      near: nearByUser.get(user.id) ?? [],
+    });
+    if (channel.error) return;
+    const recipients = channelRecipients(channel, state).filter((id) => id !== user.id);
+    sendToUsers(recipients, { t: 'typing', channelId: channel.id, id: user.id, name: user.name });
+  }
+
+  // People can take back their own messages; the office owner can remove any.
+  function handleDelete(user, ws, message) {
+    const channelId = String(message.channelId ?? '');
+    const messageId = String(message.messageId ?? '');
+    const list = history.byChannel.get(channelId);
+    const index = list ? list.findIndex((entry) => entry.id === messageId) : -1;
+    if (index < 0) {
+      send(ws, { t: 'error', message: 'That message is already gone' });
+      return;
+    }
+    const entry = list[index];
+    if (entry.fromId !== user.id && !store.isOwner(user.id)) {
+      send(ws, { t: 'error', message: 'You can only delete your own messages' });
+      return;
+    }
+    list.splice(index, 1);
+    scheduleChatSave();
+    const payload = { t: 'chat:deleted', channelId, messageId };
+    // A direct message's deletion goes only to the two people in it.
+    if (channelId.startsWith('dm:')) sendToUsers(channelId.slice(3).split('|'), payload);
+    else broadcastAll(payload);
+  }
+
+  // Owner only: disconnect someone and end their sign-ins.
+  function handleKick(user, ws, message) {
+    if (!store.isOwner(user.id)) {
+      send(ws, { t: 'error', message: 'Only the office owner can remove people' });
+      return;
+    }
+    const targetId = String(message.userId ?? '');
+    if (!targetId || targetId === user.id) return;
+    const target = store.getUser(targetId);
+    if (!target) return;
+    revokeUser(targetId);
+    lastPositions.delete(targetId);
+    for (const socket of [...socketsFor(targetId)]) socket.close(4403, 'removed');
+    send(ws, { t: 'notice', message: `${target.name} was removed from the office` });
   }
 
   function handleChat(user, ws, message) {
@@ -305,7 +432,12 @@ export function createRealtime({ store, config, authenticate, officeName, logger
     });
 
     const last = lastPositions.get(user.id);
-    const rejoin = last && Date.now() - last.at < REJOIN_WINDOW_MS ? last : null;
+    let rejoin = last && Date.now() - last.at < REJOIN_WINDOW_MS ? last : null;
+    // Never drop someone back inside a room that was locked without them.
+    const rejoinRoom = rejoin ? roomAt(state.layout, rejoin.x, rejoin.y) : null;
+    if (rejoinRoom && state.locks.has(rejoinRoom.id) && !state.locks.get(rejoinRoom.id).allowed.has(user.id)) {
+      rejoin = null;
+    }
     presence.addUser(state, {
       id: user.id,
       name: user.name,
@@ -338,6 +470,7 @@ export function createRealtime({ store, config, authenticate, officeName, logger
       iceServers: config.iceServers,
       mediaLimit: media.VIDEO_PARTICIPANT_LIMIT,
       calls: activeCalls(),
+      locks: presence.locksSnapshot(state),
     });
 
     broadcastAll(avatarsPayload());
@@ -383,6 +516,27 @@ export function createRealtime({ store, config, authenticate, officeName, logger
         case 'react':
           handleReaction(avatar, ws, message);
           break;
+        case 'room:lock':
+          handleLock(avatar, ws);
+          break;
+        case 'room:unlock':
+          handleUnlock(avatar, ws, message);
+          break;
+        case 'room:knock':
+          handleKnock(avatar, ws, message);
+          break;
+        case 'room:admit':
+          handleAdmit(avatar, ws, message);
+          break;
+        case 'typing':
+          handleTyping(avatar, ws, message);
+          break;
+        case 'chat:delete':
+          handleDelete(avatar, ws, message);
+          break;
+        case 'admin:kick':
+          handleKick(avatar, ws, message);
+          break;
         case 'ping':
           send(ws, { t: 'pong' });
           break;
@@ -406,6 +560,7 @@ export function createRealtime({ store, config, authenticate, officeName, logger
         broadcastAll(avatarsPayload());
         refreshProximity();
         for (const roomId of callRooms) broadcastCallState(roomId);
+        releaseLocks();
       }
     });
 
@@ -426,6 +581,8 @@ export function createRealtime({ store, config, authenticate, officeName, logger
       if (ticks % 1000 === 0) {
         chatLimiter.prune();
         reactionLimiter.prune();
+        typingLimiter.prune();
+        knockLimiter.prune();
         const cutoff = Date.now() - REJOIN_WINDOW_MS;
         for (const [userId, entry] of lastPositions) if (entry.at < cutoff) lastPositions.delete(userId);
       }
@@ -472,6 +629,8 @@ export function createRealtime({ store, config, authenticate, officeName, logger
     broadcastAll(avatarsPayload());
     refreshProximity();
     reconcileCalls();
+    broadcastAll(locksPayload());
+    releaseLocks();
     return layout;
   }
 

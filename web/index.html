@@ -38,6 +38,7 @@
             <option value="busy">Busy</option>
             <option value="away">Away</option>
           </select>
+          <button id="notify-toggle" class="ghost" title="Desktop notifications for direct messages, mentions and knocks">Notifications off</button>
           <button id="edit-toggle" class="ghost" hidden>Edit floor plan</button>
           <button id="sign-out" class="ghost">Sign out</button>
         </div>
@@ -47,6 +48,15 @@
         <section class="stage">
           <canvas id="office"></canvas>
           <div class="reactions" id="reactions" role="toolbar" aria-label="React"></div>
+          <div class="zoom" role="toolbar" aria-label="Zoom">
+            <button id="zoom-in" class="ghost" title="Zoom in (+)" aria-label="Zoom in">+</button>
+            <button id="zoom-out" class="ghost" title="Zoom out (-)" aria-label="Zoom out">−</button>
+            <button id="zoom-fit" class="ghost" title="Show the whole office (0)" aria-label="Show the whole office">Fit</button>
+          </div>
+          <div class="room-bar" id="room-bar" hidden>
+            <span id="room-bar-text"></span>
+            <button id="room-bar-action"></button>
+          </div>
           <p class="hint" id="hint">WASD or arrow keys to walk. Click anywhere, even another room, and you walk there through the doors. Keys 1-8 react.</p>
         </section>
 
@@ -83,6 +93,7 @@
             </div>
             <p id="chat-context" class="chat-context"></p>
             <ul id="messages" class="messages"></ul>
+            <p id="typing" class="typing" aria-live="polite"></p>
             <form id="chat-form" class="chat-form">
               <input id="chat-input" maxlength="2000" autocomplete="off" placeholder="Say something" aria-label="Message" />
               <button type="submit">Send</button>
@@ -103,6 +114,11 @@
       </aside>
 
       <div id="toast" class="toast" hidden></div>
+      <div id="knock-bar" class="knock-bar" hidden>
+        <span id="knock-text"></span>
+        <button id="knock-admit">Let in</button>
+        <button id="knock-ignore" class="ghost">Ignore</button>
+      </div>
       <div id="join-bar" class="join-bar" hidden>
         <span id="join-text"></span>
         <button id="join-camera">Join with camera</button>

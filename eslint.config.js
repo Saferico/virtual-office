@@ -26,6 +26,7 @@ const browserGlobals = {
   CanvasRenderingContext2D: 'readonly',
   RTCPeerConnection: 'readonly',
   MediaStream: 'readonly',
+  Notification: 'readonly',
 };
 
 const nodeGlobals = {

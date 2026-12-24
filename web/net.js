@@ -39,8 +39,9 @@ export function createSocket({ onMessage, onOpen, onClose }) {
     socket.addEventListener('close', (event) => {
       onClose?.(event);
       if (closed) return;
-      if (event.code === 4401) {
-        // The session is gone; let the app decide whether to sign in again.
+      if (event.code === 4401 || event.code === 4403) {
+        // The session is gone (expired, or the owner removed this person);
+        // let the app decide what to show.
         closed = true;
         return;
       }
