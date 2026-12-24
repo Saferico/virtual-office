@@ -31,6 +31,10 @@ export function loadConfig(env = process.env) {
     host: env.HOST ?? '0.0.0.0',
     officeName: env.OFFICE_NAME ?? 'Acme Studio',
     ownerName: (env.OWNER_NAME ?? '').trim(),
+    // New accounts need this code when it is set. Empty keeps sign-up open.
+    inviteCode: (env.INVITE_CODE ?? '').trim(),
+    // /metrics answers only with this token; empty turns the endpoint off.
+    metricsToken: (env.METRICS_TOKEN ?? '').trim(),
     dataDir: env.DATA_DIR ? path.resolve(env.DATA_DIR) : path.join(ROOT, 'data'),
     publicDir: env.PUBLIC_DIR ? path.resolve(env.PUBLIC_DIR) : path.join(ROOT, 'public'),
     defaultLayoutPath: path.join(ROOT, 'office.json'),

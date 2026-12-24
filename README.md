@@ -23,6 +23,13 @@ Self-hosted, one command, no paid services anywhere in the stack.
   opens again once its people leave.
 - **Zoom and a mini-map.** Wheel, pinch, the + and − buttons or the keys zoom
   the floor; the camera follows you and a mini-map shows where you are.
+- **Your own desk.** Walk up to a free desk and claim it; it then shows your
+  name, and "Go to my desk" walks you back to it from anywhere.
+- **Profiles.** Pick your avatar colour and set a short status line ("In a
+  meeting until 3") that everyone sees in the people list.
+- **Away when idle.** After ten minutes without touching the office you show
+  as away, and you are back the moment you move. Busy, or away on purpose,
+  is never overridden, and nobody on a call goes away.
 - **Find anyone in one click.** Click a name in the people list and you walk
   over to them; once you are close, the same click opens a direct chat.
 - **Presence.** Who is online, which room they are in, and a status each person
@@ -34,8 +41,12 @@ Self-hosted, one command, no paid services anywhere in the stack.
   delete their own messages.
 - **Desktop notifications** (opt in) for direct messages, mentions and knocks
   while the tab is in the background.
-- **Owner tools.** The owner edits the floor plan, can delete any message, and
-  can remove someone from the office, which ends their sign-in.
+- **Owner tools.** The owner edits the floor plan, can delete any message,
+  can remove someone from the office (which ends their sign-in), and can post
+  an announcement banner that everyone sees, newcomers included.
+- **Links in chat.** Web addresses become links that open in a new tab;
+  message text is never treated as HTML.
+- **Invite-only offices.** Set `INVITE_CODE` and new accounts need it.
 - **Chat that survives a restart.** History is saved to `DATA_DIR`, and so are
   sign-ins, so a deploy does not log the office out or wipe the conversation.
 - **Reactions.** 👋 👍 ❤️ 😂 🎉 👏 ☕ ❓ float over your avatar for everyone to see.
@@ -123,6 +134,8 @@ Everything is an environment variable, read at start up.
 | `TURN_PASSWORD` | `change-this-turn-password` | TURN password. **Change it before deploying.** |
 | `STUN_URL` | empty | Optional extra STUN server. |
 | `CHAT_HISTORY` | `on` | `off` keeps chat in memory only, so a restart clears it. |
+| `INVITE_CODE` | empty | When set, a new account needs this code. The very first account and the `OWNER_NAME` account never do. |
+| `METRICS_TOKEN` | empty | When set, `/metrics` serves Prometheus metrics to requests with `Authorization: Bearer <token>`. Empty turns it off. |
 
 Accounts are a name and an optional password. No email, no OAuth, no invites: a
 team can try it in a minute. Passwords are stored as scrypt hashes in
@@ -205,7 +218,6 @@ Next, in rough order:
   sense. `server/media.js` is where the mode decision lives, so an SFU becomes a
   second mode next to `video` and `audio`.
 - **A persistent floor plan editor with desks**, not just rooms.
-- **Invite-only offices**: owner-approved accounts instead of open sign-up.
 - **Multiple office instances behind one presence store**, so the server stops
   being a single process.
 

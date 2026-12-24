@@ -121,3 +121,58 @@ test('sessions and chat history are saved and read back', async () => {
   assert.equal(chat.office[0].body, 'hi');
   assert.ok(!fs.readFileSync(path.join(dataDir, 'sessions.json'), 'utf8').includes('token'));
 });
+
+function storeWith({ inviteCode = '', ownerName = '', desks = [] } = {}) {
+  const dataDir = makeTempDir();
+  const defaultLayoutPath = path.join(dataDir, 'default-office.json');
+  fs.writeFileSync(defaultLayoutPath, JSON.stringify({ ...TEST_LAYOUT, desks }));
+  return createStore({ dataDir, defaultLayoutPath, inviteCode, ownerName });
+}
+
+test('an invite code gates new accounts but not the first one or existing ones', async () => {
+  const store = storeWith({ inviteCode: 'open-sesame' });
+  assert.equal(store.inviteRequired(), false, 'the first account sets the office up');
+  const ada = await store.signIn('Ada', 'pw');
+  assert.equal(store.inviteRequired(), true);
+  await assert.rejects(store.signIn('Bo', ''), (error) => error.status === 403);
+  await assert.rejects(store.signIn('Bo', '', 'wrong'), (error) => error.status === 403);
+  const bo = await store.signIn('Bo', '', ' open-sesame ');
+  assert.ok(bo.id);
+  assert.equal((await store.signIn('Ada', 'pw')).id, ada.id, 'existing accounts need no code');
+});
+
+test('the OWNER_NAME account can be created without the invite code', async () => {
+  const store = storeWith({ inviteCode: 'code', ownerName: 'Boss' });
+  await store.signIn('Ada', '');
+  const boss = await store.signIn('Boss', '');
+  assert.equal(boss.isOwner, true);
+});
+
+test('profiles take only offered colours and a clean status line', async () => {
+  const store = storeWith();
+  const ada = await store.signIn('Ada', '');
+  assert.throws(() => store.updateProfile(ada.id, { color: 'red' }));
+  const saved = store.updateProfile(ada.id, { color: '#A3E635', statusText: '  Lunch\n back at 2  ' });
+  assert.equal(saved.color, '#a3e635');
+  assert.equal(saved.statusText, 'Lunch back at 2');
+  assert.equal(store.updateProfile(ada.id, { statusText: 'x'.repeat(200) }).statusText.length, 60);
+});
+
+test('one desk per person, one person per desk, and removed desks are released', async () => {
+  const desks = [
+    { id: 'd1', label: 'Window', x: 100, y: 100 },
+    { id: 'd2', label: 'Corner', x: 200, y: 100 },
+  ];
+  const store = storeWith({ desks });
+  const ada = await store.signIn('Ada', '');
+  const bo = await store.signIn('Bo', '');
+  assert.equal(store.claimDesk(ada.id, 'd1').deskId, 'd1');
+  assert.throws(() => store.claimDesk(bo.id, 'd1'), (error) => error.status === 409);
+  assert.throws(() => store.claimDesk(bo.id, 'nope'), (error) => error.status === 404);
+  store.claimDesk(ada.id, 'd2');
+  assert.deepEqual(Object.keys(store.deskClaims()), ['d2'], 'moving desks frees the old one');
+  store.claimDesk(bo.id, 'd1');
+  store.saveLayout({ ...TEST_LAYOUT, desks: [desks[0]] });
+  assert.deepEqual(store.deskClaims(), { d1: { userId: bo.id, name: 'Bo' } });
+  assert.equal(store.claimDesk(bo.id, null).deskId, null);
+});

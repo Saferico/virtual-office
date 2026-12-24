@@ -8,6 +8,7 @@ import { createLimiter } from './ratelimit.js';
 import { isReaction } from '../shared/reactions.js';
 import { DOOR_REACH, distanceToRoom } from '../shared/locks.js';
 import { roomAt, roomById } from '../shared/layout.js';
+import { DESK_REACH } from '../shared/profile.js';
 import {
   OFFICE_CHANNEL,
   appendMessage,
@@ -32,6 +33,12 @@ const REJOIN_WINDOW_MS = 15 * 60 * 1000;
 const CHAT_SAVE_DELAY_MS = 1000;
 
 const TYPING_LIMIT = { capacity: 3, refillPerSecond: 0.5 };
+const PROFILE_LIMIT = { capacity: 5, refillPerSecond: 0.2 };
+const ANNOUNCE_LIMIT = { capacity: 2, refillPerSecond: 1 / 30 };
+const ANNOUNCE_MAX = 280;
+// A new arrival still sees an announcement made in the last few hours.
+const ANNOUNCE_KEEP_MS = 6 * 60 * 60 * 1000;
+
 const KNOCK_LIMIT = { capacity: 1, refillPerSecond: 0.2 };
 
 export function createRealtime({ store, config, authenticate, revokeUser = () => {}, officeName, logger = console }) {
@@ -49,6 +56,10 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
   const reactionLimiter = createLimiter({ capacity: 4, refillPerSecond: 1 });
   const typingLimiter = createLimiter(TYPING_LIMIT);
   const knockLimiter = createLimiter(KNOCK_LIMIT);
+  const profileLimiter = createLimiter(PROFILE_LIMIT);
+  const announceLimiter = createLimiter(ANNOUNCE_LIMIT);
+  let announcement = null;
+  const counters = { chatMessages: 0, reactions: 0, knocks: 0, callJoins: 0 };
   const lastPositions = new Map();
   let chatSaveTimer = null;
   let ticks = 0;
@@ -95,6 +106,10 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
 
   function broadcastAll(payload) {
     for (const ws of wss?.clients ?? []) send(ws, payload);
+  }
+
+  function desksPayload() {
+    return { t: 'desks', desks: store.deskClaims?.() ?? {} };
   }
 
   function locksPayload() {
@@ -255,6 +270,7 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
       send(ws, { t: 'error', message: 'You just knocked. Give them a moment.' });
       return;
     }
+    counters.knocks += 1;
     sendToUsers(usersInRoom(roomId), { t: 'room:knock', roomId, fromId: user.id, fromName: user.name });
     send(ws, { t: 'room:knocked', roomId });
   }
@@ -308,6 +324,77 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
     else broadcastAll(payload);
   }
 
+  // Your own colour and status line, saved with your account.
+  function handleProfile(user, ws, message) {
+    if (!store.updateProfile) return;
+    if (!profileLimiter.take(user.id)) {
+      send(ws, { t: 'error', message: 'Slow down a little with profile changes' });
+      return;
+    }
+    try {
+      const saved = store.updateProfile(user.id, {
+        color: message.color === undefined ? undefined : message.color,
+        statusText: message.statusText === undefined ? undefined : message.statusText,
+      });
+      user.color = saved.color;
+      user.statusText = saved.statusText;
+      send(ws, { t: 'profile', self: saved });
+      broadcastAll(avatarsPayload());
+    } catch (error) {
+      send(ws, { t: 'error', message: error.message });
+    }
+  }
+
+  // Claim the desk you are standing at, or give yours back.
+  function handleDesk(user, ws, message) {
+    if (!store.claimDesk) return;
+    const deskId = message.deskId === null ? null : String(message.deskId ?? '');
+    if (deskId !== null) {
+      const desk = state.layout.desks.find((candidate) => candidate.id === deskId);
+      if (!desk) {
+        send(ws, { t: 'error', message: 'That desk is not on the floor plan' });
+        return;
+      }
+      const cx = desk.x + desk.w / 2;
+      const cy = desk.y + desk.h / 2;
+      if (Math.hypot(user.x - cx, user.y - cy) > DESK_REACH + Math.max(desk.w, desk.h) / 2) {
+        send(ws, { t: 'error', message: 'Walk up to the desk to claim it' });
+        return;
+      }
+    }
+    try {
+      const saved = store.claimDesk(user.id, deskId);
+      send(ws, { t: 'profile', self: saved });
+      broadcastAll(desksPayload());
+    } catch (error) {
+      send(ws, { t: 'error', message: error.message });
+    }
+  }
+
+  // Owner only: a banner for everyone in the office. An empty body clears it.
+  function handleAnnounce(user, ws, message) {
+    if (!store.isOwner(user.id)) {
+      send(ws, { t: 'error', message: 'Only the office owner can make announcements' });
+      return;
+    }
+    const body = String(message.body ?? '').trim();
+    if (body.length > ANNOUNCE_MAX) {
+      send(ws, { t: 'error', message: `Announcements are limited to ${ANNOUNCE_MAX} characters` });
+      return;
+    }
+    if (body && !announceLimiter.take(user.id)) {
+      send(ws, { t: 'error', message: 'You just made an announcement. Wait a little.' });
+      return;
+    }
+    announcement = body ? { body, fromName: user.name, ts: new Date().toISOString(), at: Date.now() } : null;
+    broadcastAll({ t: 'announce', body, fromName: user.name, ts: announcement?.ts ?? null });
+  }
+
+  function currentAnnouncement() {
+    if (!announcement || Date.now() - announcement.at > ANNOUNCE_KEEP_MS) return null;
+    return { body: announcement.body, fromName: announcement.fromName, ts: announcement.ts };
+  }
+
   // Owner only: disconnect someone and end their sign-ins.
   function handleKick(user, ws, message) {
     if (!store.isOwner(user.id)) {
@@ -358,6 +445,7 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
       ts: new Date().toISOString(),
     };
     appendMessage(history, channel.id, entry);
+    counters.chatMessages += 1;
     scheduleChatSave();
     sendToUsers(channelRecipients(channel, state), { t: 'chat', channelId: channel.id, message: entry });
   }
@@ -366,6 +454,7 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
   function handleReaction(user, ws, message) {
     if (!isReaction(message.emoji)) return;
     if (!reactionLimiter.take(user.id)) return;
+    counters.reactions += 1;
     broadcastAll({ t: 'react', id: user.id, emoji: message.emoji });
   }
 
@@ -382,6 +471,7 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
     }
     // Everyone in the room learns the roster changed, including the newcomer,
     // whose client uses it to decide who dials whom.
+    counters.callJoins += 1;
     sendToUsers([user.id], { t: 'call:joined', roomId: user.roomId, mode: result.mode });
     broadcastCallState(user.roomId);
   }
@@ -442,6 +532,7 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
       id: user.id,
       name: user.name,
       color: user.color,
+      statusText: user.statusText ?? '',
       x: rejoin?.x,
       y: rejoin?.y,
       status: rejoin?.status,
@@ -459,7 +550,7 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
 
     send(ws, {
       t: 'welcome',
-      self: { id: user.id, name: user.name, color: user.color, isOwner: store.isOwner(user.id) },
+      self: store.publicUser?.(user.id) ?? { id: user.id, name: user.name, color: user.color, isOwner: store.isOwner(user.id) },
       office: store.getLayout(),
       officeName,
       proximityRadius: config.proximityRadius,
@@ -471,6 +562,8 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
       mediaLimit: media.VIDEO_PARTICIPANT_LIMIT,
       calls: activeCalls(),
       locks: presence.locksSnapshot(state),
+      desks: store.deskClaims?.() ?? {},
+      announcement: currentAnnouncement(),
     });
 
     broadcastAll(avatarsPayload());
@@ -537,6 +630,15 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
         case 'admin:kick':
           handleKick(avatar, ws, message);
           break;
+        case 'profile':
+          handleProfile(avatar, ws, message);
+          break;
+        case 'desk:claim':
+          handleDesk(avatar, ws, message);
+          break;
+        case 'announce':
+          handleAnnounce(avatar, ws, message);
+          break;
         case 'ping':
           send(ws, { t: 'pong' });
           break;
@@ -583,6 +685,8 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
         reactionLimiter.prune();
         typingLimiter.prune();
         knockLimiter.prune();
+        profileLimiter.prune();
+        announceLimiter.prune();
         const cutoff = Date.now() - REJOIN_WINDOW_MS;
         for (const [userId, entry] of lastPositions) if (entry.at < cutoff) lastPositions.delete(userId);
       }
@@ -630,8 +734,29 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
     refreshProximity();
     reconcileCalls();
     broadcastAll(locksPayload());
+    broadcastAll(desksPayload());
     releaseLocks();
     return layout;
+  }
+
+  function metrics(extra = {}) {
+    const callSizes = [...calls.calls.values()].map((call) => call.size);
+    const lines = [
+      ['vo_online_people', 'gauge', 'People connected right now', presence.onlineCount(state)],
+      ['vo_accounts', 'gauge', 'Accounts on this server', extra.users ?? 0],
+      ['vo_sessions', 'gauge', 'Active sign-in sessions', extra.sessions ?? 0],
+      ['vo_rooms', 'gauge', 'Rooms on the floor plan', state.layout.rooms.length],
+      ['vo_locked_rooms', 'gauge', 'Rooms locked right now', state.locks.size],
+      ['vo_calls', 'gauge', 'Room calls in progress', callSizes.length],
+      ['vo_call_participants', 'gauge', 'People on a call', callSizes.reduce((sum, size) => sum + size, 0)],
+      ['vo_chat_channels', 'gauge', 'Chat channels with history', history.byChannel.size],
+      ['vo_chat_messages_total', 'counter', 'Chat messages since start', counters.chatMessages],
+      ['vo_reactions_total', 'counter', 'Reactions since start', counters.reactions],
+      ['vo_knocks_total', 'counter', 'Knocks since start', counters.knocks],
+      ['vo_call_joins_total', 'counter', 'Call joins since start', counters.callJoins],
+      ['vo_uptime_seconds', 'gauge', 'Seconds since the process started', Math.round(process.uptime())],
+    ];
+    return lines.map(([name, type, help, value]) => `# HELP ${name} ${help}\n# TYPE ${name} ${type}\n${name} ${value}`).join('\n') + '\n';
   }
 
   function stats() {
@@ -645,5 +770,5 @@ export function createRealtime({ store, config, authenticate, revokeUser = () =>
     };
   }
 
-  return { attach, start, stop, applyLayout, stats, state, history, calls, flushChat };
+  return { attach, start, stop, applyLayout, stats, metrics, state, history, calls, flushChat };
 }

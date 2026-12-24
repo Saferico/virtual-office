@@ -19,6 +19,10 @@
         <input id="login-name" name="name" required maxlength="32" autocomplete="nickname" placeholder="Ada Lovelace" />
         <label for="login-password">Password <span class="muted">(optional)</span></label>
         <input id="login-password" name="password" type="password" maxlength="200" autocomplete="current-password" placeholder="leave empty to try it out" />
+        <div id="login-invite-row" hidden>
+          <label for="login-invite">Invite code <span class="muted">(new accounts only)</span></label>
+          <input id="login-invite" name="invite" maxlength="200" autocomplete="off" placeholder="from the office owner" />
+        </div>
         <button type="submit" id="login-submit">Enter the office</button>
         <p id="login-error" class="error" role="alert"></p>
       </form>
@@ -32,7 +36,7 @@
         </div>
         <div class="me">
           <span class="dot" id="me-dot" data-status="available"></span>
-          <span id="me-name"></span>
+          <button id="me-name" class="ghost me-name" title="Your colour, status line and desk"></button>
           <select id="status-select" aria-label="Your status">
             <option value="available">Available</option>
             <option value="busy">Busy</option>
@@ -111,6 +115,42 @@
         </div>
         <ul id="editor-rooms" class="editor-rooms"></ul>
         <p id="editor-error" class="error" role="alert"></p>
+      </aside>
+
+      <div id="announce-bar" class="announce-bar" hidden role="status">
+        <span class="announce-icon" aria-hidden="true">📣</span>
+        <span id="announce-text"></span>
+        <button id="announce-close" class="ghost" aria-label="Hide the announcement">Hide</button>
+      </div>
+
+      <div id="desk-bar" class="desk-bar" hidden>
+        <span id="desk-bar-text"></span>
+        <button id="desk-bar-action"></button>
+      </div>
+
+      <aside id="profile" class="profile" hidden aria-label="Your profile">
+        <h2>You</h2>
+        <label>Colour</label>
+        <div id="profile-colors" class="profile-colors"></div>
+        <label for="profile-status">Status line <span class="muted">(everyone sees it)</span></label>
+        <input id="profile-status" maxlength="60" placeholder="In a meeting until 3" />
+        <p id="profile-desk" class="muted"></p>
+        <div class="profile-actions">
+          <button id="profile-go-desk" class="ghost">Go to my desk</button>
+          <button id="profile-release-desk" class="ghost">Give my desk back</button>
+        </div>
+        <div id="profile-owner" hidden>
+          <label for="profile-announce">Announcement to the whole office</label>
+          <textarea id="profile-announce" maxlength="280" rows="2" placeholder="All hands at 4 in the Kitchen"></textarea>
+          <div class="profile-actions">
+            <button id="profile-announce-post">Post</button>
+            <button id="profile-announce-clear" class="ghost">Clear</button>
+          </div>
+        </div>
+        <div class="profile-actions">
+          <button id="profile-save">Save</button>
+          <button id="profile-close" class="ghost">Close</button>
+        </div>
       </aside>
 
       <div id="toast" class="toast" hidden></div>

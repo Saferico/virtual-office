@@ -48,7 +48,7 @@ export function isStandable(state, x, y) {
   return !overlapsWall(state.walls, x, y, WALL_CLEARANCE);
 }
 
-export function addUser(state, { id, name, color, status = DEFAULT_STATUS, x, y }) {
+export function addUser(state, { id, name, color, status = DEFAULT_STATUS, statusText = '', x, y }) {
   if (state.users.has(id)) return state.users.get(id);
   const spawn = spawnPoint(state.layout);
   const offset = (state.users.size % 8) * 26;
@@ -60,6 +60,7 @@ export function addUser(state, { id, name, color, status = DEFAULT_STATUS, x, y 
     name,
     color,
     status: STATUSES.includes(status) ? status : DEFAULT_STATUS,
+    statusText: typeof statusText === 'string' ? statusText : '',
     x: placed.x,
     y: placed.y,
     roomId: roomAt(state.layout, placed.x, placed.y)?.id ?? null,
@@ -198,6 +199,7 @@ export function snapshot(state) {
     name: user.name,
     color: user.color,
     status: user.status,
+    statusText: user.statusText ?? '',
     x: Math.round(user.x * 10) / 10,
     y: Math.round(user.y * 10) / 10,
     roomId: user.roomId,
