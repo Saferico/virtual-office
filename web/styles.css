@@ -224,6 +224,70 @@ input:focus, select:focus, button:focus-visible {
 .people-list .remove { padding: 1px 6px; font-size: 10px; margin-left: 4px; }
 #notify-toggle.active { color: var(--green); border-color: var(--green); }
 
+/* Profile, desks, announcements ------------------------------------------ */
+.me-name { padding: 2px 8px; font-weight: 600; }
+.profile {
+  position: fixed;
+  top: 56px;
+  right: 344px;
+  width: 300px;
+  padding: 14px;
+  display: grid;
+  gap: 8px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.45);
+  z-index: 26;
+}
+.profile h2 { margin: 0; font-size: 15px; }
+.profile label { font-size: 12px; color: var(--muted); }
+.profile textarea { resize: vertical; font: inherit; }
+.profile-colors { display: flex; flex-wrap: wrap; gap: 6px; }
+.swatch-button { width: 24px; height: 24px; padding: 0; border-radius: 7px; border: 2px solid transparent; cursor: pointer; }
+.swatch-button.selected { border-color: #fff; }
+.profile-actions { display: flex; gap: 8px; }
+.profile-actions button { flex: 1; padding: 6px 8px; font-size: 12px; }
+.people-list .status-text { display: block; font-size: 11px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; }
+.desk-bar {
+  position: fixed;
+  left: 50%;
+  transform: translateX(-50%);
+  bottom: 96px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: var(--bg-panel);
+  border: 1px solid var(--line);
+  font-size: 12px;
+  z-index: 7;
+}
+.desk-bar button { padding: 4px 10px; font-size: 12px; }
+.announce-bar {
+  position: fixed;
+  top: 60px;
+  left: 50%;
+  transform: translateX(-50%);
+  max-width: min(720px, calc(100% - 24px));
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 12px;
+  background: #2a2419;
+  border: 1px solid var(--amber);
+  font-size: 13px;
+  z-index: 34;
+}
+.announce-bar button { padding: 3px 10px; font-size: 12px; }
+.messages .body a { color: #8fb8ff; text-decoration: underline; overflow-wrap: anywhere; }
+
+@media (max-width: 900px) {
+  .profile { right: 12px; }
+}
+
 /* Reactions -------------------------------------------------------------- */
 .reactions {
   position: absolute;

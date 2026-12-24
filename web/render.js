@@ -117,10 +117,11 @@ export function createRenderer(canvas) {
     }
   }
 
-  function drawProps(office) {
+  function drawProps(office, desks, selfId) {
     for (const desk of office.desks) {
-      ctx.fillStyle = '#22304a';
-      ctx.strokeStyle = '#33456b';
+      const claim = desks?.[desk.id];
+      ctx.fillStyle = claim?.userId === selfId ? '#2a3d63' : '#22304a';
+      ctx.strokeStyle = claim?.userId === selfId ? '#4f7cff' : claim ? '#3e5580' : '#33456b';
       ctx.lineWidth = 1;
       roundedRect(px(desk.x), py(desk.y), s(desk.w), s(desk.h), 5);
       ctx.fill();
@@ -179,7 +180,7 @@ export function createRenderer(canvas) {
     ctx.restore();
   }
 
-  function drawRoomLabels(office, locks) {
+  function drawRoomLabels(office, locks, desks) {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
     const locked = new Set((locks ?? []).map((lock) => lock.roomId));
@@ -192,9 +193,13 @@ export function createRenderer(canvas) {
     }
     ctx.font = '9px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
     ctx.fillStyle = 'rgba(160, 176, 205, 0.45)';
+    // A claimed desk shows whose it is.
     for (const desk of office.desks) {
-      if (!desk.label) continue;
-      ctx.fillText(desk.label, px(desk.x + desk.w / 2), py(desk.y + desk.h / 2));
+      const claim = desks?.[desk.id];
+      const label = claim ? claim.name : desk.label;
+      if (!label) continue;
+      ctx.fillStyle = claim ? 'rgba(200, 214, 238, 0.8)' : 'rgba(160, 176, 205, 0.45)';
+      ctx.fillText(label, px(desk.x + desk.w / 2), py(desk.y + desk.h / 2));
     }
   }
 
@@ -399,16 +404,16 @@ export function createRenderer(canvas) {
   }
 
   function draw(scene) {
-    const { office, avatars, selfId, near, target, path, reactions, locks, callPeers, proximityRadius, editor } = scene;
+    const { office, avatars, selfId, near, target, path, reactions, locks, desks, callPeers, proximityRadius, editor } = scene;
     resizeIfNeeded();
     fit(office, avatars.get(selfId));
     drawFloor(office);
     drawRooms(office);
-    drawProps(office);
+    drawProps(office, desks, selfId);
     drawEditor(office, editor ?? {});
     drawWalls(office);
     drawLocks(office, locks);
-    drawRoomLabels(office, locks);
+    drawRoomLabels(office, locks, desks);
     drawNearLinks(avatars, near, selfId);
     drawPath(avatars.get(selfId), path);
     drawTarget(target);

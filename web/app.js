@@ -11,6 +11,9 @@ import { findPath } from '../shared/pathfind.js';
 import { spatialGain } from '../shared/spatial.js';
 import { REACTIONS, REACTION_MS } from '../shared/reactions.js';
 import { DOOR_REACH, distanceToRoom, isLockable, wallsFor } from '../shared/locks.js';
+import { autoStatus } from '../shared/idle.js';
+import { linkParts } from '../shared/links.js';
+import { AVATAR_COLORS, DESK_REACH } from '../shared/profile.js';
 
 const WALK_SPEED = 230; // world pixels per second
 const MOVE_SEND_MS = 90;
@@ -29,6 +32,26 @@ const els = {
   officeName: document.getElementById('office-name'),
   meDot: document.getElementById('me-dot'),
   meName: document.getElementById('me-name'),
+  loginInviteRow: document.getElementById('login-invite-row'),
+  loginInvite: document.getElementById('login-invite'),
+  announceBar: document.getElementById('announce-bar'),
+  announceText: document.getElementById('announce-text'),
+  announceClose: document.getElementById('announce-close'),
+  deskBar: document.getElementById('desk-bar'),
+  deskBarText: document.getElementById('desk-bar-text'),
+  deskBarAction: document.getElementById('desk-bar-action'),
+  profile: document.getElementById('profile'),
+  profileColors: document.getElementById('profile-colors'),
+  profileStatus: document.getElementById('profile-status'),
+  profileDesk: document.getElementById('profile-desk'),
+  profileGoDesk: document.getElementById('profile-go-desk'),
+  profileReleaseDesk: document.getElementById('profile-release-desk'),
+  profileOwner: document.getElementById('profile-owner'),
+  profileAnnounce: document.getElementById('profile-announce'),
+  profileAnnouncePost: document.getElementById('profile-announce-post'),
+  profileAnnounceClear: document.getElementById('profile-announce-clear'),
+  profileSave: document.getElementById('profile-save'),
+  profileClose: document.getElementById('profile-close'),
   statusSelect: document.getElementById('status-select'),
   editToggle: document.getElementById('edit-toggle'),
   signOut: document.getElementById('sign-out'),
@@ -98,6 +121,11 @@ const state = {
   lastTypingSent: 0,
   knock: null,
   notify: localStorage.getItem('vo.notify') === 'on',
+  desks: {},
+  profileColor: null,
+  lastActivity: performance.now(),
+  autoAway: false,
+  announcementHidden: null,
   spatial: localStorage.getItem('vo.spatial') !== 'off',
   lastSpatial: 0,
   near: [],
@@ -178,6 +206,13 @@ async function boot() {
   }
   els.login.hidden = false;
   els.loginName.focus();
+  // Invite-only offices ask for the code on the sign-in form.
+  try {
+    const { inviteRequired } = await api('/api/office');
+    els.loginInviteRow.hidden = !inviteRequired;
+  } catch {
+    // The form still works; the server says so if a code is needed.
+  }
 }
 
 els.loginForm.addEventListener('submit', async (event) => {
@@ -187,7 +222,7 @@ els.loginForm.addEventListener('submit', async (event) => {
   try {
     const { token, user, officeName } = await api('/api/session', {
       method: 'POST',
-      body: { name: els.loginName.value, password: els.loginPassword.value },
+      body: { name: els.loginName.value, password: els.loginPassword.value, invite: els.loginInvite.value },
     });
     localStorage.setItem('vo.token', token);
     startSession(token, user, officeName);
@@ -225,7 +260,168 @@ els.signOut.addEventListener('click', async () => {
 
 els.statusSelect.addEventListener('change', () => {
   els.meDot.dataset.status = els.statusSelect.value;
+  state.autoAway = false;
   socket.send({ t: 'status', status: els.statusSelect.value });
+});
+
+/* Away when idle ---------------------------------------------------------- */
+
+function markActive() {
+  state.lastActivity = performance.now();
+  if (state.autoAway) checkIdle();
+}
+
+for (const type of ['keydown', 'pointerdown', 'wheel']) window.addEventListener(type, markActive, { passive: true });
+let lastPointerActivity = 0;
+window.addEventListener(
+  'pointermove',
+  () => {
+    const now = performance.now();
+    if (now - lastPointerActivity > 2000) {
+      lastPointerActivity = now;
+      markActive();
+    }
+  },
+  { passive: true },
+);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) markActive();
+});
+
+function checkIdle() {
+  if (!state.self || !socket.connected) return;
+  // Someone on a call is busy talking, not away.
+  const idleMs = media.state.roomId ? 0 : performance.now() - state.lastActivity;
+  const next = autoStatus({ status: els.statusSelect.value, auto: state.autoAway, idleMs });
+  if (!next) return;
+  state.autoAway = next.auto;
+  els.statusSelect.value = next.status;
+  els.meDot.dataset.status = next.status;
+  socket.send({ t: 'status', status: next.status });
+}
+
+setInterval(checkIdle, 15000);
+
+/* Profile, desks, announcements ----------------------------------------- */
+
+function openProfile() {
+  if (!state.self) return;
+  state.profileColor = state.self.color;
+  els.profileColors.innerHTML = '';
+  for (const color of AVATAR_COLORS) {
+    const swatch = document.createElement('button');
+    swatch.type = 'button';
+    swatch.className = 'swatch-button';
+    swatch.style.background = color;
+    swatch.setAttribute('aria-label', `Colour ${color}`);
+    swatch.classList.toggle('selected', color === state.profileColor);
+    swatch.addEventListener('click', () => {
+      state.profileColor = color;
+      for (const other of els.profileColors.children) other.classList.toggle('selected', other === swatch);
+    });
+    els.profileColors.append(swatch);
+  }
+  els.profileStatus.value = state.self.statusText ?? '';
+  els.profileOwner.hidden = !state.self.isOwner;
+  renderProfileDesk();
+  els.profile.hidden = false;
+  els.profileStatus.focus();
+}
+
+function myDesk() {
+  return state.self?.deskId ? state.office?.desks.find((desk) => desk.id === state.self.deskId) ?? null : null;
+}
+
+function renderProfileDesk() {
+  const desk = myDesk();
+  els.profileDesk.textContent = desk
+    ? `Your desk: ${desk.label || desk.id}`
+    : 'No desk yet. Walk up to a free desk to claim it.';
+  els.profileGoDesk.hidden = !desk;
+  els.profileReleaseDesk.hidden = !desk;
+}
+
+els.meName.addEventListener('click', () => {
+  if (els.profile.hidden) openProfile();
+  else els.profile.hidden = true;
+});
+els.profileClose.addEventListener('click', () => {
+  els.profile.hidden = true;
+});
+els.profileSave.addEventListener('click', () => {
+  const update = {};
+  if (state.profileColor && state.profileColor !== state.self.color) update.color = state.profileColor;
+  if (els.profileStatus.value.trim() !== (state.self.statusText ?? '')) update.statusText = els.profileStatus.value;
+  if (Object.keys(update).length > 0) socket.send({ t: 'profile', ...update });
+  els.profile.hidden = true;
+});
+els.profileGoDesk.addEventListener('click', () => {
+  const desk = myDesk();
+  if (!desk) return;
+  els.profile.hidden = true;
+  walkTo({ x: desk.x + desk.w / 2, y: desk.y + desk.h + 22 });
+});
+els.profileReleaseDesk.addEventListener('click', () => {
+  socket.send({ t: 'desk:claim', deskId: null });
+});
+els.profileAnnouncePost.addEventListener('click', () => {
+  const body = els.profileAnnounce.value.trim();
+  if (!body) return;
+  socket.send({ t: 'announce', body });
+  els.profileAnnounce.value = '';
+});
+els.profileAnnounceClear.addEventListener('click', () => socket.send({ t: 'announce', body: '' }));
+
+function deskNearMe() {
+  if (!state.office) return null;
+  let best = null;
+  for (const desk of state.office.desks) {
+    const d = Math.hypot(state.me.x - (desk.x + desk.w / 2), state.me.y - (desk.y + desk.h / 2));
+    if (d <= DESK_REACH + Math.max(desk.w, desk.h) / 2 && (!best || d < best.d)) best = { desk, d };
+  }
+  return best?.desk ?? null;
+}
+
+function renderDeskBar() {
+  const desk = deskNearMe();
+  if (!desk || !state.self) {
+    els.deskBar.hidden = true;
+    return;
+  }
+  const claim = state.desks[desk.id];
+  const name = desk.label || 'This desk';
+  if (claim?.userId === state.self.id) {
+    els.deskBarText.textContent = `${name} is your desk`;
+    els.deskBarAction.hidden = true;
+  } else if (claim) {
+    els.deskBarText.textContent = `${claim.name}'s desk`;
+    els.deskBarAction.hidden = true;
+  } else {
+    els.deskBarText.textContent = `${name} is free`;
+    els.deskBarAction.textContent = state.self.deskId ? 'Move here' : 'Claim desk';
+    els.deskBarAction.dataset.desk = desk.id;
+    els.deskBarAction.hidden = false;
+  }
+  els.deskBar.hidden = false;
+}
+
+els.deskBarAction.addEventListener('click', () => {
+  if (els.deskBarAction.dataset.desk) socket.send({ t: 'desk:claim', deskId: els.deskBarAction.dataset.desk });
+});
+
+function showAnnouncement(announcement) {
+  if (!announcement?.body) {
+    els.announceBar.hidden = true;
+    return;
+  }
+  els.announceText.textContent = `${announcement.body} · ${announcement.fromName}`;
+  els.announceBar.hidden = state.announcementHidden === announcement.ts;
+  els.announceBar.dataset.ts = announcement.ts ?? '';
+}
+
+els.announceClose.addEventListener('click', () => {
+  state.announcementHidden = els.announceBar.dataset.ts || null;
+  els.announceBar.hidden = true;
 });
 
 /* Realtime messages ------------------------------------------------------ */
@@ -318,6 +514,19 @@ function handleMessage(message) {
       }
       break;
     }
+    case 'profile':
+      state.self = { ...state.self, ...message.self };
+      els.meName.textContent = state.self.name;
+      if (!els.profile.hidden) renderProfileDesk();
+      break;
+    case 'desks':
+      state.desks = message.desks ?? {};
+      renderDeskBar();
+      break;
+    case 'announce':
+      showAnnouncement(message.body ? { body: message.body, fromName: message.fromName, ts: message.ts } : null);
+      if (message.body) notify(`Announcement from ${message.fromName}`, message.body);
+      break;
     case 'notice':
       showToast(message.message);
       break;
@@ -396,6 +605,9 @@ function onWelcome(message) {
   maybeShowJoinBar();
   renderRoomBar();
   renderNotifyToggle();
+  state.desks = message.desks ?? {};
+  renderDeskBar();
+  showAnnouncement(message.announcement);
 }
 
 function onAvatars(avatars) {
@@ -665,6 +877,7 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Escape') {
     stopWalking();
+    els.profile.hidden = true;
     return;
   }
   if (event.key === '+' || event.key === '=') {
@@ -849,6 +1062,7 @@ function frame(now) {
     if (now - (frame.lastRoomBar ?? 0) > 250) {
       frame.lastRoomBar = now;
       renderRoomBar();
+      renderDeskBar();
     }
     const roomId = currentRoomId();
     if (roomId !== state.roomId) {
@@ -893,6 +1107,7 @@ function draw() {
     path: state.path,
     reactions: activeReactions(),
     locks: state.locks,
+    desks: state.desks,
     callPeers: allCallPeerIds(),
     proximityRadius: state.proximityRadius,
     editor: editor.isOpen() ? editor.scene() : {},
@@ -947,6 +1162,12 @@ function renderPeople() {
       const who = document.createElement('span');
       who.className = 'who';
       who.textContent = person.id === state.self?.id ? `${person.name} (you)` : person.name;
+      if (person.statusText) {
+        const line = document.createElement('span');
+        line.className = 'status-text';
+        line.textContent = person.statusText;
+        who.append(line);
+      }
 
       const tag = document.createElement('span');
       tag.className = 'tag';
@@ -1073,7 +1294,20 @@ function renderMessages(channelId) {
     who.textContent = message.fromId === state.self?.id ? 'You' : message.fromName;
     const body = document.createElement('span');
     body.className = 'body';
-    body.textContent = message.body;
+    // Web addresses become links that open in a new tab; nothing in a
+    // message is ever treated as HTML.
+    for (const part of linkParts(message.body)) {
+      if (!part.href) {
+        body.append(document.createTextNode(part.text));
+        continue;
+      }
+      const link = document.createElement('a');
+      link.href = part.href;
+      link.textContent = part.text;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer nofollow';
+      body.append(link);
+    }
     if (message.fromId !== state.self?.id && mentionsMe(message.body)) item.classList.add('mention');
     item.append(who, body);
     if (message.id && (message.fromId === state.self?.id || state.self?.isOwner)) {

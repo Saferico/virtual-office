@@ -8,6 +8,7 @@ import crypto from 'node:crypto';
 import { promisify } from 'node:util';
 import { normalizeLayout, validateLayout } from '../shared/layout.js';
 import { createLimiter } from './ratelimit.js';
+import { AVATAR_COLORS, STATUS_TEXT_MAX } from '../shared/profile.js';
 
 // The async scrypt runs on libuv's thread pool. The sync version blocked the
 // event loop for every sign-in, which froze movement and chat for everyone
@@ -18,6 +19,27 @@ const COLORS = [
   '#4f7cff', '#ff8a4f', '#3ecf8e', '#c77dff',
   '#ffd166', '#4fd1c5', '#f6709b', '#8fb8ff',
 ];
+
+export { AVATAR_COLORS, STATUS_TEXT_MAX };
+
+// A status line is shown to everyone, so keep it short, on one line and free
+// of control characters.
+export function cleanStatusText(value) {
+  const hidden = (code) =>
+    code < 0x20 || code === 0x7f || (code >= 0x200b && code <= 0x200f) ||
+    (code >= 0x202a && code <= 0x202e) || (code >= 0x2066 && code <= 0x2069);
+  return Array.from(String(value ?? ''), (char) => (hidden(char.codePointAt(0)) ? ' ' : char))
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, STATUS_TEXT_MAX);
+}
+
+function sameSecret(a, b) {
+  const left = crypto.createHash('sha256').update(String(a)).digest();
+  const right = crypto.createHash('sha256').update(String(b)).digest();
+  return crypto.timingSafeEqual(left, right);
+}
 
 export class AuthError extends Error {
   constructor(message, status = 400) {
@@ -76,7 +98,7 @@ const SIGN_IN_FAILURES = { capacity: 5, refillPerSecond: 1 / 12 };
 
 const MAX_SAVED_SESSIONS = 5000;
 
-export function createStore({ dataDir, defaultLayoutPath, ownerName = '', now = () => Date.now() }) {
+export function createStore({ dataDir, defaultLayoutPath, ownerName = '', inviteCode = '', now = () => Date.now() }) {
   fs.mkdirSync(dataDir, { recursive: true });
   const usersFile = path.join(dataDir, 'users.json');
   const layoutFile = path.join(dataDir, 'office.json');
@@ -120,7 +142,17 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '', now = 
 
   // Sign in, or create the account on first use. Passwords are optional: an
   // empty password is stored as no password, so a team can try it in a minute.
-  async function signIn(rawName, rawPassword) {
+  // With INVITE_CODE set, a new account needs the code. Two accounts never
+  // need it: the very first one (so the office can be set up) and the one
+  // named in OWNER_NAME. Existing accounts sign in as before.
+  function needsInvite(name) {
+    if (!inviteCode) return false;
+    if (users.size === 0) return false;
+    if (ownerName && name.toLowerCase() === ownerName.toLowerCase()) return false;
+    return true;
+  }
+
+  async function signIn(rawName, rawPassword, rawInvite = '') {
     const name = cleanName(rawName);
     const password = String(rawPassword ?? '');
     if (password.length > 200) throw new AuthError('That password is too long');
@@ -146,11 +178,14 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '', now = 
         persistUsers();
       }
     } else {
+      if (needsInvite(name) && !sameSecret(String(rawInvite ?? '').trim(), inviteCode)) {
+        throw new AuthError('This office is invite only. Ask the owner for the invite code.', 403);
+      }
       const hash = password ? await hashPassword(password) : null;
       // Hashing yields to the event loop, so two people can race for one new
       // name. Whoever lands second signs in to the account the first created.
       const raced = findByName(name);
-      if (raced) return signIn(rawName, rawPassword);
+      if (raced) return signIn(rawName, rawPassword, rawInvite);
       if (users.size >= 200) throw new AuthError('This office is full', 403);
       user = {
         id: crypto.randomUUID(),
@@ -164,7 +199,58 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '', now = 
       persistUsers();
     }
 
-    return { id: user.id, name: user.name, color: user.color, isOwner: isOwner(user.id) };
+    return publicUser(user);
+  }
+
+  function publicUser(user) {
+    return {
+      id: user.id,
+      name: user.name,
+      color: user.color,
+      statusText: user.statusText ?? '',
+      deskId: user.deskId ?? null,
+      isOwner: isOwner(user.id),
+    };
+  }
+
+  // A person's own look and status line.
+  function updateProfile(userId, { color, statusText } = {}) {
+    const user = users.get(userId);
+    if (!user) throw new AuthError('Unknown person', 404);
+    if (color !== undefined) {
+      const value = String(color).toLowerCase();
+      if (!AVATAR_COLORS.includes(value)) throw new AuthError('Pick one of the offered colours');
+      user.color = value;
+    }
+    if (statusText !== undefined) user.statusText = cleanStatusText(statusText);
+    persistUsers();
+    return publicUser(user);
+  }
+
+  // One desk per person and one person per desk. null gives the desk back.
+  function claimDesk(userId, deskId) {
+    const user = users.get(userId);
+    if (!user) throw new AuthError('Unknown person', 404);
+    if (deskId === null) {
+      delete user.deskId;
+      persistUsers();
+      return publicUser(user);
+    }
+    const desk = layout.desks.find((candidate) => candidate.id === deskId);
+    if (!desk) throw new AuthError('That desk is not on the floor plan', 404);
+    const holder = [...users.values()].find((other) => other.deskId === deskId && other.id !== userId);
+    if (holder) throw new AuthError(`That desk is ${holder.name}'s`, 409);
+    user.deskId = deskId;
+    persistUsers();
+    return publicUser(user);
+  }
+
+  function deskClaims() {
+    const claims = {};
+    for (const user of users.values()) {
+      if (user.deskId) claims[user.deskId] = { userId: user.id, name: user.name };
+    }
+    return claims;
   }
 
   function getLayout() {
@@ -180,13 +266,28 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '', now = 
     }
     layout = normalizeLayout(candidate);
     writeJsonAtomic(layoutFile, layout);
+    releaseMissingDesks();
     return layout;
   }
 
   function resetLayout() {
     layout = defaultLayout;
     writeJsonAtomic(layoutFile, layout);
+    releaseMissingDesks();
     return layout;
+  }
+
+  // A desk taken off the floor plan is no longer anyone's.
+  function releaseMissingDesks() {
+    const ids = new Set(layout.desks.map((desk) => desk.id));
+    let changed = false;
+    for (const user of users.values()) {
+      if (user.deskId && !ids.has(user.deskId)) {
+        delete user.deskId;
+        changed = true;
+      }
+    }
+    if (changed) persistUsers();
   }
 
   // Sessions are stored as SHA-256 hashes of the token, so a copy of the data
@@ -227,6 +328,11 @@ export function createStore({ dataDir, defaultLayoutPath, ownerName = '', now = 
 
   return {
     signIn,
+    updateProfile,
+    claimDesk,
+    deskClaims,
+    publicUser: (id) => (users.has(id) ? publicUser(users.get(id)) : null),
+    inviteRequired: () => Boolean(inviteCode) && users.size > 0,
     loadSessions,
     saveSessions,
     loadChat,

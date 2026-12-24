@@ -20,6 +20,8 @@ services:
       TURN_PASSWORD: ${TURN_PASSWORD:-change-this-turn-password}
       STUN_URL: ${STUN_URL:-}
       CHAT_HISTORY: ${CHAT_HISTORY:-on}
+      INVITE_CODE: ${INVITE_CODE:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
     volumes:
       - ./data:/app/data
     depends_on:

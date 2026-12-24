@@ -132,6 +132,7 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
     dataDir: config.dataDir,
     defaultLayoutPath: config.defaultLayoutPath,
     ownerName: config.ownerName,
+    inviteCode: config.inviteCode,
   });
 
   // Keyed by a hash of the token. Saved to disk so a restart or a deploy does
@@ -232,13 +233,36 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
     const { pathname } = url;
 
     try {
+      // Prometheus text format, for whoever runs the server. Off unless
+      // METRICS_TOKEN is set, and then only with that token.
+      if (pathname === '/metrics') {
+        const token = bearerToken(req);
+        if (!config.metricsToken || !token || hashToken(token) !== hashToken(config.metricsToken)) {
+          json(res, 404, { error: 'Unknown endpoint' });
+          return;
+        }
+        const body = realtime.metrics({ sessions: sessions.size, users: dataStore.userCount?.() ?? 0 });
+        res.writeHead(200, {
+          ...SECURITY_HEADERS,
+          'content-type': 'text/plain; version=0.0.4; charset=utf-8',
+          'cache-control': 'no-store',
+          'content-length': Buffer.byteLength(body),
+        });
+        res.end(body);
+        return;
+      }
+
       if (pathname === '/healthz') {
         json(res, 200, { ok: true, uptime: Math.round(process.uptime()), ...realtime.stats() });
         return;
       }
 
       if (pathname === '/api/office' && req.method === 'GET') {
-        json(res, 200, { office: dataStore.getLayout(), officeName: config.officeName });
+        json(res, 200, {
+          office: dataStore.getLayout(),
+          officeName: config.officeName,
+          inviteRequired: dataStore.inviteRequired?.() ?? false,
+        });
         return;
       }
 
@@ -261,7 +285,7 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
 
       if (pathname === '/api/session' && req.method === 'POST') {
         const body = await readBody(req);
-        const user = await dataStore.signIn(body.name, body.password);
+        const user = await dataStore.signIn(body.name, body.password, body.invite);
         const token = issueToken(user.id);
         json(res, 200, { token, user, officeName: config.officeName });
         return;
@@ -274,7 +298,7 @@ export function createApp({ config = loadConfig(), store = null, logger = consol
           return;
         }
         json(res, 200, {
-          user: { id: user.id, name: user.name, color: user.color, isOwner: dataStore.isOwner(user.id) },
+          user: dataStore.publicUser?.(user.id) ?? { id: user.id, name: user.name, color: user.color, isOwner: dataStore.isOwner(user.id) },
           officeName: config.officeName,
         });
         return;

@@ -5,7 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { connectSocket, signIn, sleep, startTestServer } from './helpers.js';
+import { TEST_LAYOUT, connectSocket, signIn, sleep, startTestServer } from './helpers.js';
 
 async function withServer(fn) {
   const server = await startTestServer();
@@ -620,4 +620,90 @@ test('the owner can remove someone, which ends their sign-in', async () => {
     assert.equal(session.status, 401);
     adaSocket.close();
   });
+});
+
+test('profile changes, desk claims and announcements reach everyone', async () => {
+  const layout = { ...TEST_LAYOUT, desks: [{ id: 'd1', label: 'Window', x: 120, y: 170, w: 90, h: 50 }] };
+  const server = await startTestServer({ layout });
+  try {
+    const ada = await signIn(server.url, 'Ada');
+    const bo = await signIn(server.url, 'Bo');
+    const adaSocket = connectSocket(server.port, ada.token);
+    const boSocket = connectSocket(server.port, bo.token);
+    await adaSocket.ready;
+    await boSocket.ready;
+    await adaSocket.waitFor((message) => message.t === 'welcome');
+    const boWelcome = await boSocket.waitFor((message) => message.t === 'welcome');
+    assert.deepEqual(boWelcome.desks, {});
+
+    adaSocket.send({ t: 'profile', color: '#a3e635', statusText: 'Heads down' });
+    const avatars = await boSocket.waitFor(
+      (message) => message.t === 'avatars' && message.avatars.some((avatar) => avatar.statusText === 'Heads down'),
+      { label: 'profile broadcast' },
+    );
+    assert.equal(avatars.avatars.find((avatar) => avatar.id === ada.user.id).color, '#a3e635');
+
+    adaSocket.send({ t: 'desk:claim', deskId: 'd1' });
+    const desks = await boSocket.waitFor((message) => message.t === 'desks' && message.desks.d1, { label: 'desk claim' });
+    assert.equal(desks.desks.d1.userId, ada.user.id);
+
+    adaSocket.send({ t: 'announce', body: 'All hands at 4' });
+    const banner = await boSocket.waitFor((message) => message.t === 'announce', { label: 'announcement' });
+    assert.equal(banner.body, 'All hands at 4');
+    boSocket.send({ t: 'announce', body: 'not the owner' });
+    await boSocket.waitFor((message) => message.t === 'error' && /owner/.test(message.message), { label: 'refused' });
+
+    const late = await signIn(server.url, 'Cy');
+    const lateSocket = connectSocket(server.port, late.token);
+    await lateSocket.ready;
+    const lateWelcome = await lateSocket.waitFor((message) => message.t === 'welcome');
+    assert.equal(lateWelcome.announcement.body, 'All hands at 4', 'a newcomer still sees it');
+    assert.equal(lateWelcome.desks.d1.name, 'Ada');
+
+    adaSocket.close();
+    boSocket.close();
+    lateSocket.close();
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('an invite-only office asks new accounts for the code', async () => {
+  const server = await startTestServer({ inviteCode: 'team-2027' });
+  try {
+    await signIn(server.url, 'Ada');
+    const office = await fetch(`${server.url}/api/office`).then((response) => response.json());
+    assert.equal(office.inviteRequired, true);
+    const refused = await fetch(`${server.url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Bo' }),
+    });
+    assert.equal(refused.status, 403);
+    const welcomed = await fetch(`${server.url}/api/session`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name: 'Bo', invite: 'team-2027' }),
+    });
+    assert.equal(welcomed.status, 200);
+  } finally {
+    await server.app.close();
+  }
+});
+
+test('metrics are off by default and need the token when on', async () => {
+  await withServer(async ({ url }) => {
+    assert.equal((await fetch(`${url}/metrics`)).status, 404);
+  });
+  const server = await startTestServer({ metricsToken: 'scrape-me' });
+  try {
+    assert.equal((await fetch(`${server.url}/metrics`)).status, 404);
+    const response = await fetch(`${server.url}/metrics`, { headers: { authorization: 'Bearer scrape-me' } });
+    assert.equal(response.status, 200);
+    const body = await response.text();
+    assert.match(body, /^# HELP vo_online_people/m);
+    assert.match(body, /^vo_rooms 2$/m);
+  } finally {
+    await server.app.close();
+  }
 });
